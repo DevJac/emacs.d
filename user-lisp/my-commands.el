@@ -163,6 +163,7 @@ into the minibuffer."
   (interactive)
   (my/line-wrap-reset)
   (toggle-word-wrap 1)
+  (setq-local visual-wrap-extra-indent 0)
   (visual-wrap-prefix-mode 1))
 
 ;;;###autoload
