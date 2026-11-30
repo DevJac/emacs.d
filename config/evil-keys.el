@@ -40,8 +40,8 @@
   (kbd "<leader> p g h") #'my/search-home
   (kbd "<leader> p g c") #'my/search-code
   (kbd "<leader> p g n") #'my/search-notes
-  (kbd "<leader> p g e") #'my/search-emacs
-  (kbd "<leader> p g r") #'my/search-recent
+  (kbd "<leader> p g e") #'my/search-emacs-config
+  (kbd "<leader> p g r") #'my/search-recent-project
   ;;; project keybinds - end
   (kbd "<leader> t t") #'whitespace-mode
   (kbd "<leader> t w 1") #'my/line-wrap-truncate
