@@ -49,6 +49,8 @@
   (kbd "<leader> t w 3") #'my/line-wrap-word
   (kbd "<leader> t w 4") #'my/line-wrap-narrow
   (kbd "<leader> t w 5") #'my/line-wrap-center
+  (kbd "<leader> t r m") #'total-review-mark
+  (kbd "<leader> t r u") #'total-review-unmark
   (kbd "<leader> o s") #'insert-timestamp
   (kbd "<leader> o i h") #'org-insert-heading-promote
   (kbd "<leader> o i j") #'org-insert-heading-down
