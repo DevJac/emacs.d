@@ -4,12 +4,18 @@
 ;; it comes with Emacs.
 (keymap-global-set "C-x C-b" #'ibuffer)
 (with-eval-after-load 'ibuffer
-  (evil-define-key 'normal ibuffer-mode-map
+  (evil-define-key '(motion normal) ibuffer-mode-map
     ;; V was trying to ibuffer-do-revert before
     "V" #'evil-visual-line)
   (evil-define-key 'visual ibuffer-mode-map
     ;; u was trying to evil-downcase before
     "u" #'ibuffer-unmark-forward))
+
+;; magit binds the SPC key, but we want it as our leader key
+(with-eval-after-load 'magit
+  (evil-define-key '(motion normal) magit-mode-map
+    (kbd "SPC") '(menu-item "" nil :filter (lambda (_) (key-binding [leader])))
+    (kbd "g SPC") #'magit-diff-show-or-scroll-up))
 
 ;;; evil keys
 
