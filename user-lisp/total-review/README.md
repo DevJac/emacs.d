@@ -1,4 +1,4 @@
-# Total Review 0.3.1
+# Total Review 0.3.2
 
 Total Review is an experimental Emacs package for tracking which lines of a
 text file you have personally reviewed. It leaves source files untouched, uses
@@ -57,6 +57,8 @@ Marking and unmarking a region **update all unchanged, reviewable lines**,
 while silently skipping new or modified Git lines. A selection containing only
 changed lines does nothing; it does not raise an error or write review state.
 The same behavior applies when operating on just one line.
+Both commands deactivate the region after successful completion, even if no
+lines were eligible. If an error occurs, the region remains active.
 
 ## Git-backed review model
 

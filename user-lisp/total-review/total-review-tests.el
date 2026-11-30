@@ -82,6 +82,53 @@
           (with-current-buffer buffer (set-buffer-modified-p nil))
           (kill-buffer buffer))))))
 
+(ert-deftest total-review-mark-and-unmark-deactivate-region ()
+  "Marking and unmarking preserve text, point and mark, but clear selection."
+  (total-review-tests--sandbox
+    (let* ((text "alpha\nbeta\ngamma\n")
+           (path (total-review-tests--write
+                  (expand-file-name "sample.el" total-review-tests--sources)
+                  text))
+           (buffer (find-file-noselect path)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (total-review-track)
+            (let ((transient-mark-mode t))
+              (goto-char (point-min))
+              (set-mark (point))
+              (forward-line 2)
+              (activate-mark)
+              (let ((saved-point (point))
+                    (saved-mark (mark)))
+                (should (use-region-p))
+                (total-review-mark)
+                (should-not mark-active)
+                (should (= (point) saved-point))
+                (should (= (mark) saved-mark))
+                (should (equal total-review--base-flags "110"))
+                (activate-mark)
+                (should (use-region-p))
+                (total-review-unmark)
+                (should-not mark-active)
+                (should (= (point) saved-point))
+                (should (= (mark) saved-mark))
+                (should (equal total-review--base-flags "000"))
+                (should (equal (buffer-string) text)))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(ert-deftest total-review-mark-and-unmark-error-preserve-region ()
+  "An unsuccessful operation must not deactivate the selection."
+  (with-temp-buffer
+    (insert "alpha\nbeta\n")
+    (let ((transient-mark-mode t))
+      (set-mark (point-min))
+      (activate-mark)
+      (cl-letf (((symbol-function 'total-review--set-lines)
+                 (lambda (&rest _) (user-error "Test error"))))
+        (dolist (command '(total-review-mark total-review-unmark))
+          (should-error (funcall command) :type 'user-error)
+          (should (use-region-p)))))))
+
 (ert-deftest total-review-untrack-deletes-review-data-not-source ()
   "Untracking removes metadata, snapshot, and highlights, but not the file."
   (total-review-tests--sandbox
@@ -1234,7 +1281,16 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
                                       (string-prefix-p "Total Review:" format-string))
                              (cl-incf messages)))))
                 (total-review-mark)
-                (total-review-unmark))
+                (total-review-unmark)
+                (let ((transient-mark-mode t))
+                  (dolist (command '(total-review-mark total-review-unmark))
+                    (goto-char (point-min))
+                    (set-mark (point))
+                    (forward-line 1)
+                    (activate-mark)
+                    (should (use-region-p))
+                    (funcall command)
+                    (should-not mark-active))))
               (should (zerop writes))
               (should (zerop messages)))
             (should (equal total-review--base-flags "00"))

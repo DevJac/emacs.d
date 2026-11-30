@@ -1,6 +1,6 @@
 ;;; total-review.el --- Track line review coverage against committed or saved text  -*- lexical-binding: t; -*-
 
-;; Version: 0.3.1
+;; Version: 0.3.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
@@ -977,16 +977,20 @@ If the selection has no reviewable lines, do nothing silently."
 ;;;###autoload
 (defun total-review-mark ()
   "Mark reviewable lines at point or in the region as reviewed.
-Silently skip lines changed relative to the committed baseline."
+Silently skip lines changed relative to the committed baseline.
+Deactivate the region after successful completion."
   (interactive)
-  (total-review--set-lines ?1))
+  (total-review--set-lines ?1)
+  (deactivate-mark))
 
 ;;;###autoload
 (defun total-review-unmark ()
   "Mark reviewable lines at point or in the region as unreviewed.
-Silently skip lines changed relative to the committed baseline."
+Silently skip lines changed relative to the committed baseline.
+Deactivate the region after successful completion."
   (interactive)
-  (total-review--set-lines ?0))
+  (total-review--set-lines ?0)
+  (deactivate-mark))
 
 (defun total-review--jump (index)
   "Jump to zero-based line INDEX in the current source buffer."
