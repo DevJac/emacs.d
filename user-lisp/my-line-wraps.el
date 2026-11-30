@@ -26,6 +26,14 @@
 
 ;;;###autoload
 (defun my/line-wrap-word ()
+  "Wrap at word boundaries."
+  (interactive)
+  (my/line-wrap-reset)
+  (toggle-word-wrap 1)
+  (visual-wrap-prefix-mode 1))
+
+;;;###autoload
+(defun my/line-wrap-word-indent ()
   "Wrap at word boundaries, indenting continuations."
   (interactive)
   (my/line-wrap-reset)

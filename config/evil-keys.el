@@ -47,8 +47,9 @@
   (kbd "<leader> t w 1") #'my/line-wrap-truncate
   (kbd "<leader> t w 2") #'my/line-wrap-character
   (kbd "<leader> t w 3") #'my/line-wrap-word
-  (kbd "<leader> t w 4") #'my/line-wrap-narrow
-  (kbd "<leader> t w 5") #'my/line-wrap-center
+  (kbd "<leader> t w 4") #'my/line-wrap-word-indent
+  (kbd "<leader> t w 5") #'my/line-wrap-narrow
+  (kbd "<leader> t w 6") #'my/line-wrap-center
   (kbd "<leader> t r m") #'total-review-mark
   (kbd "<leader> t r u") #'total-review-unmark
   (kbd "<leader> o s") #'insert-timestamp
