@@ -34,7 +34,7 @@ Return t if the FILE loads, nil otherwise."
                   "config/total-review.el"
                   "config/undo-hl.el"
                   "config/whitespace.el"
-                  "config/evil-keys.el"))
+                  "config/keybinds.el"))
     (unless (my/load-init-file file)
       (cl-incf errors)))
   (if (zerop errors)
