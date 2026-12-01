@@ -1,21 +1,24 @@
-;;; total-review.el --- Track line review coverage against committed or saved text  -*- lexical-binding: t; -*-
+;;; total-review.el --- Track which lines have been reviewed -*- lexical-binding: t; -*-
 
 ;; Version: 0.3.2
-;; Package-Requires: ((emacs "29.1"))
+;; Package-Requires: ((emacs "31.1"))
 ;; Keywords: tools, convenience
 
 ;;; Commentary:
 ;;
-;; For Git-committed files, Total Review tracks review status per committed
-;; file version and maps those bits onto unchanged lines in the live buffer.
-;; Editing, saving and undoing cannot change the committed baseline.  Separate
-;; states for multiple committed versions allow branch-switch restoration.
-;; Files not present in HEAD use the earlier snapshot-based approach.
-;; Source files and the Git repository are never modified by Total Review.
+;; I often get the urge to rewrite my Emacs config or other projects.
+;; I rewrite projects as a way to systematically refresh my memory of
+;; the entire project. I waste a lot of time rewriting projects.
 ;;
-;; The database is central, per profile and project.  Git and GNU diff are
-;; required for Git-backed tracking.  This is an experimental package; back
-;; up review data while testing it.  Version 1 databases are not migrated.
+;; So I create total-review to help me systematically review projects
+;; and track my progress. Now I do total reviews instead of total
+;; rewrites.
+;;
+;; total-review tracks text files and which lines need review. In git
+;; projects, only lines that have been committed are tracked.
+;;
+;; total-review does its best to track which lines have been reviewed
+;; across file changes and git branch changes.
 
 ;;; Code:
 
