@@ -4,6 +4,9 @@
 (require 'cl-lib)
 (require 'total-review)
 
+(defvar total-review-tests--sources nil
+  "Temporary source directory for the current test sandbox.")
+
 (defmacro total-review-tests--sandbox (&rest body)
   "Execute BODY with a fresh Total Review database and source directory."
   (declare (indent 0) (debug t))
@@ -852,13 +855,18 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
                    (table (string-match "Reviewed  Pending" body))
                    (footer (concat
                             (make-string 65 ?-) "\n"
-                            (format "%-9d %-9d %-9d %s\n"
-                                    2 2 4 "Totals"))))
+                            "       2        2      4  Totals\n")))
               (should (string-match-p
                        "Uncommitted changes: 78 insertions, 32 deletions" body))
               (should tracked)
               (should summary)
               (should table)
+              (should (string-match-p
+                       (regexp-quote "Reviewed  Pending  Total  File\n") body))
+              (should (string-match-p
+                       (regexp-quote "       2        1      3  /tmp/one.el\n") body))
+              (should (string-match-p
+                       (regexp-quote "       0        1      1  /tmp/two.el\n") body))
               (should (< tracked summary))
               (should (< summary table))
               (should (string-match-p
@@ -867,6 +875,34 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
               (should-not (string-match-p "Readable tracked files" body))
               (should (string-suffix-p footer body))
               (should-not (string-match-p "%" footer)))))
+      (when (buffer-live-p report)
+        (kill-buffer report)))))
+
+
+(ert-deftest total-review-report-widens-numeric-columns ()
+  "Keep the file column aligned when totals exceed the default widths."
+  (let ((report (get-buffer-create "*Total Review Report*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'total-review--scope)
+                   (lambda (&optional _location)
+                     (list :directory "/tmp/total-review-report-test/"
+                           :kind 'global :root nil)))
+                  ((symbol-function 'total-review--collect)
+                   (lambda (_directory)
+                     (list :entries '(("/tmp/one.el" 45000 45000 90000)
+                                      ("/tmp/two.el" 5000 5000 10000))
+                           :reviewed 50000 :pending 50000 :total 100000)))
+                  ((symbol-function 'pop-to-buffer)
+                   (lambda (buffer &rest _) buffer)))
+          (total-review-report)
+          (with-current-buffer report
+            (let ((body (buffer-string)))
+              (dolist (line '("Reviewed  Pending   Total  File"
+                              "   45000    45000   90000  /tmp/one.el"
+                              "    5000     5000   10000  /tmp/two.el"
+                              "   50000    50000  100000  Totals"))
+                (should (string-match-p (regexp-quote (concat line "\n"))
+                                        body))))))
       (when (buffer-live-p report)
         (kill-buffer report)))))
 
@@ -1220,8 +1256,9 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (total-review-track)
             (goto-char (point-min))
             (insert "new\n")
-            (forward-line 2)
+            (forward-line 1)
             (insert "modified-")
+            (should (equal (buffer-string) "new\na\nmodified-b\nc\n"))
             (should (equal (total-review--sync) "-0-0"))
             (should (equal (append total-review--mapping nil)
                            '(nil 0 nil 2)))

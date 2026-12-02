@@ -1,4 +1,4 @@
-# Total Review 0.3.5
+# Total Review 0.3.8
 
 Total Review is an experimental Emacs package for tracking which lines of a
 text file you have personally reviewed. It leaves source files untouched, uses
@@ -157,6 +157,9 @@ The same progress wording is used in `mark`, `unmark`, `progress`, `refresh`
 ```text
 Reviewed 85 / 120 lines (70.8%), 35 pending
 ```
+
+The report's Reviewed, Pending, and Total table columns are right-aligned.
+The widths expand as needed for larger project-wide totals.
 
 ## Snapshot fallback
 

@@ -1,6 +1,6 @@
 ;;; total-review.el --- Track line review coverage against committed or saved text  -*- lexical-binding: t; -*-
 
-;; Version: 0.3.5
+;; Version: 0.3.8
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
@@ -1327,6 +1327,12 @@ snapshot for other files, even when visiting buffers have unsaved edits."
          (errors (plist-get stats :errors))
          (reviewed (plist-get stats :reviewed))
          (total (plist-get stats :total))
+         (pending (plist-get stats :pending))
+         ;; Align numbers with their headings, widening columns for large totals.
+         (row-format (format "%%%ds  %%%ds  %%%ds  "
+                             (max 8 (length (number-to-string reviewed)))
+                             (max 7 (length (number-to-string pending)))
+                             (max 5 (length (number-to-string total)))))
          (root (plist-get scope :root))
          (source-dir default-directory)
          (out (get-buffer-create "*Total Review Report*")))
@@ -1356,12 +1362,11 @@ snapshot for other files, even when visiting buffers have unsaved edits."
           (dolist (error-message errors)
             (insert "  " error-message "\n"))
           (insert "\n"))
-        (insert (format "%-9s %-9s %-9s %s\n"
-                        "Reviewed" "Pending" "Total" "File"))
+        (insert (format row-format "Reviewed" "Pending" "Total") "File\n")
         (insert (make-string 65 ?-) "\n")
         (dolist (entry entries)
           (pcase-let ((`(,path ,r ,p ,n) entry))
-            (insert (format "%-9d %-9d %-9d " r p n))
+            (insert (format row-format r p n))
             (insert-text-button
              (if root (file-relative-name path root)
                (abbreviate-file-name path))
@@ -1370,8 +1375,7 @@ snapshot for other files, even when visiting buffers have unsaved edits."
              'action #'total-review--report-visit)
             (insert "\n")))
         (insert (make-string 65 ?-) "\n")
-        (insert (format "%-9d %-9d %-9d %s\n"
-                        reviewed (plist-get stats :pending) total "Totals"))
+        (insert (format row-format reviewed pending total) "Totals\n")
         (goto-char (point-min))
         (special-mode)))
     (pop-to-buffer out)))
