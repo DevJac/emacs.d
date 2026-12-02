@@ -36,7 +36,7 @@
         `((".*" ,auto-save-dir sha1))))
 
 ;; Remember recently opened files
-(setq recentf-max-saved-items 200)
+(setq recentf-max-saved-items 60)
 (recentf-mode 1)
 
 ;; Remember recent minibuffer entries, such as M-x commands
@@ -56,7 +56,7 @@
 
 ;; Scroll customizations: scroll margin and avoid recentering point
 (setq scroll-margin 2)
-(setq scroll-conservatively 101)
+(setq scroll-conservatively 60)
 
 ;; Don't indent with TABs; this is buffer local so we change the default
 (setq-default indent-tabs-mode nil)
