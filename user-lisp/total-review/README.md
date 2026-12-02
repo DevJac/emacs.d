@@ -1,4 +1,4 @@
-# Total Review 0.3.2
+# Total Review 0.3.5
 
 Total Review is an experimental Emacs package for tracking which lines of a
 text file you have personally reviewed. It leaves source files untouched, uses
@@ -28,21 +28,24 @@ and a GNU-compatible `diff` command.
 (global-total-review-mode 1)
 ```
 
-The global mode highlights **already tracked** files; it does not
-indiscriminately add every opened file to the review database.
+The global mode highlights files with saved review state, whether tracked or
+not. It does not indiscriminately add every opened file to the database.
+Enable `total-review-mode` manually to highlight any eligible file, even
+before saving any review marks.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
 | `total-review-track` | Start tracking the current file |
-| `total-review-untrack` | Discard the current file's review state, with confirmation |
+| `total-review-untrack` | Exclude the current file from project-wide review, preserving progress |
+| `total-review-forget` | Select one or more saved files and erase review history, with confirmation; keep tracking status |
 | `total-review-track-project` | Add eligible project files, with confirmation |
 | `total-review-track-dired` | Add marked Dired files |
-| `total-review-untrack-dired` | Untrack marked Dired files, with confirmation |
+| `total-review-untrack-dired` | Exclude marked Dired files, preserving progress |
 | `total-review-list-skipped-project-files` | View project-filter exclusions and reasons |
 | `total-review-mode` | Toggle pending-line highlighting in the current buffer |
-| `global-total-review-mode` | Highlight files already tracked in the active profile |
+| `global-total-review-mode` | Highlight files with saved review state in the active profile |
 | `total-review-mark` | Mark current/selected unchanged lines as reviewed |
 | `total-review-unmark` | Undo a review mark on current/selected unchanged lines |
 | `total-review-next` | Jump to next visible pending line in this file |
@@ -52,6 +55,29 @@ indiscriminately add every opened file to the review database.
 | `total-review-report` | Report progress in the project or global scope |
 | `total-review-refresh` | Re-map lines against the baseline and refresh highlighting |
 | `total-review-switch-profile` | Select a profile and refresh open buffers |
+
+### Tracking, review history, and highlighting
+
+Tracking only determines inclusion in project-wide reports and random review
+navigation. Mark, unmark, progress, refresh, next, and random work on an
+eligible file regardless of tracking status. Marking an untracked file saves
+review bits without tracking it; checking a previously unseen file's progress
+or enabling its minor mode alone does not create a database record.
+
+Untracking (including Dired) is reversible and does not require confirmation.
+It preserves review history and does not turn off the minor mode. Tracking
+again includes the existing marks in the report. Use `total-review-forget` to
+reset all review history in the active profile, including historical Git
+versions. A tracked file remains tracked with zero reviewed lines; an
+untracked file's saved record is removed. Forget requires confirmation.
+
+`M-x total-review-forget` offers standard minibuffer completion over saved
+files in the current project (or the global scope outside projects), including
+untracked files with review data and missing files. Select one or more files
+using `completing-read-multiple` (normally comma-separated); Vertico and other
+completion frontends work without a package dependency. One confirmation
+covers the selection. Use `C-u M-x total-review-forget` to forget just the
+current file without the selection prompt.
 
 Marking and unmarking a region **update all unchanged, reviewable lines**,
 while silently skipping new or modified Git lines. A selection containing only
@@ -104,11 +130,13 @@ pending. A previously saved version of the *current* committed file can still
 restore its stored bits.
 
 **For a missing Git-backed path**, the database retains its review history.
-This avoids losing progress when switching branches. Missing files are omitted
-from report totals and reported as unprocessable until they reappear. Use
-`total-review-untrack` or `total-review-untrack-dired` while the file exists to
-explicitly remove its history. There is no dedicated missing-path untrack
-command yet.
+This avoids losing progress when switching branches, deleting or renaming
+files. Missing Git-backed paths are silently omitted from report totals and
+random navigation, without warnings. If a path reappears, its retained review
+state is used again. Select its stored path using `total-review-forget` to
+explicitly reset its review history even while missing. Its tracking status
+is preserved; a missing tracked Git path retains only its last baseline with
+zero review bits. There is no dedicated missing-path untrack command yet.
 
 ### What progress percentages mean
 
@@ -116,8 +144,8 @@ Percentages are based on **the full baseline**, not only lines currently
 visible in the working tree. For example, if a 100-line committed file has 80
 reviewed bits and 20 pending bits, its progress remains 80% even when you
 remove or rewrite several lines without committing. The report separately
-shows changed working lines and committed lines absent/modified in the buffer.
-It counts replacements in both categories, not as a single changed line.
+shows uncommitted changes as insertions and deletions, counting replacements
+in both categories, not as a single changed line.
 
 Navigation targets only pending committed lines that remain unchanged in the
 working buffer. This means the number of navigable pending lines can be smaller
@@ -143,10 +171,12 @@ operation transfers its existing bits to that committed baseline, switches its
 backend to Git, and removes the old snapshot after successfully saving the new
 metadata. No explicit conversion command is needed.
 
-Snapshot-backed files confirmed missing are still automatically forgotten when
+Tracked snapshot-backed files confirmed missing are still automatically forgotten when
 `total-review-report`, `total-review-random-project`, or
 `total-review-track-project` scans their database, provided the parent directory
 is accessible. Missing Git-backed files are *not* automatically forgotten.
+Untracked records are excluded from these scans, so their saved history is
+left alone.
 
 ## Appearance
 
@@ -185,12 +215,14 @@ all databases remains centralized:
 The location is controlled by `total-review-directory`. No files are written
 in `.git/` or inside source repositories by Total Review. Each version 2
 metadata file is named `<hash-of-absolute-file-path>.state` and contains a Lisp
-property list. Git records contain a path, repository root, Git-relative path,
+property list. The `:tracked` flag controls inclusion in project-wide review;
+existing version 2 records without the flag are treated as tracked, so 0.3.x
+review data remains usable. Git records contain a path, repository root, Git-relative path,
 an active committed object ID, and a list of per-version flags and the commit
 where that version was first encountered. Snapshot records instead contain a
 snapshot filename and the current flags.
 
-A single tracked Git record may grow as more committed versions are encountered;
+A single Git review record may grow as more committed versions are encountered;
 there is currently no automatic pruning of historical review states.
 
 ## Project tracking filter

@@ -1,29 +1,28 @@
-;;; total-review.el --- Track which lines have been reviewed -*- lexical-binding: t; -*-
+;;; total-review.el --- Track line review coverage against committed or saved text  -*- lexical-binding: t; -*-
 
-;; Version: 0.3.2
-;; Package-Requires: ((emacs "31.1"))
+;; Version: 0.3.5
+;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
 ;;; Commentary:
 ;;
-;; I often get the urge to rewrite my Emacs config or other projects.
-;; I rewrite projects as a way to systematically refresh my memory of
-;; the entire project. I waste a lot of time rewriting projects.
+;; For Git-committed files, Total Review tracks review status per committed
+;; file version and maps those bits onto unchanged lines in the live buffer.
+;; Editing, saving and undoing cannot change the committed baseline.  Separate
+;; states for multiple committed versions allow branch-switch restoration.
+;; Files not present in HEAD use the earlier snapshot-based approach.
+;; Source files and the Git repository are never modified by Total Review.
 ;;
-;; So I create total-review to help me systematically review projects
-;; and track my progress. Now I do total reviews instead of total
-;; rewrites.
-;;
-;; total-review tracks text files and which lines need review. In git
-;; projects, only lines that have been committed are tracked.
-;;
-;; total-review does its best to track which lines have been reviewed
-;; across file changes and git branch changes.
+;; Tracking determines report scope, independently of saved review bits.
+;; The database is central, per profile and project.  Git and GNU diff are
+;; required for Git-backed tracking.  This is an experimental package; back
+;; up review data while testing it.  Version 1 databases are not migrated.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'color)
+(require 'crm)
 (require 'diff)
 (require 'project)
 
@@ -79,7 +78,13 @@ without changing syntax highlighting or the text background."
   "Vector mapping working-line indices to committed-line indices, or nil.")
 
 (defvar-local total-review--wanted nil
-  "Non-nil if highlighting was requested, even if a profile lacks this file.")
+  "Non-nil if highlighting was explicitly requested in this buffer.")
+
+(defvar total-review--automatic-mode nil
+  "Non-nil while enabling highlighting automatically.")
+
+(defvar-local total-review--new-state nil
+  "Transient Git baseline for a file with no saved review record.")
 
 (defvar total-review--switching-profile nil
   "Non-nil while updating buffer modes after a profile switch.")
@@ -159,6 +164,7 @@ or directory; its containing project determines the database."
     (unless (and (listp state)
                  (equal (plist-get state :version) 2)
                  (stringp path) (file-name-absolute-p path)
+                 (memq (plist-get state :tracked) '(nil t))
                  (equal (file-name-nondirectory file)
                         (concat (total-review--id path) ".state"))
                  (pcase backend
@@ -190,11 +196,18 @@ or directory; its containing project determines the database."
     state))
 
 (defun total-review--load (path &optional directory)
-  "Load review state for canonical PATH, or nil if not tracked."
+  "Load review state for canonical PATH, or nil if none exists."
   (let* ((dir (or directory (total-review--database path)))
          (file (total-review--state-path path dir)))
     (when (file-exists-p file)
       (total-review--read-state-file file dir))))
+
+(defun total-review--tracked-p (state)
+  "Return non-nil if STATE belongs to the active review scope.
+Existing version 2 records without a tracking flag are tracked."
+  (and state (if (plist-member state :tracked)
+                 (plist-get state :tracked)
+               t)))
 
 (defun total-review--line-count ()
   "Count actual lines, excluding the imaginary line after a final LF."
@@ -218,11 +231,12 @@ or directory; its containing project determines the database."
           (rename-file tmp (total-review--state-path path directory) t))
       (when (file-exists-p tmp) (delete-file tmp)))))
 
-(defun total-review--save (path flags &optional old-state snapshot-changed directory)
+(defun total-review--save (path flags &optional old-state snapshot-changed directory tracked)
   "Persist FLAGS for PATH, optionally updating the source snapshot.
 OLD-STATE contains prior metadata.  If SNAPSHOT-CHANGED is non-nil,
 create a new source snapshot from the current buffer before atomically
-committing the state.  DIRECTORY overrides the resolved database."
+committing the state.  DIRECTORY overrides the resolved database.
+TRACKED sets initial tracking status; an existing state's status is kept."
   (let* ((dir (or directory (total-review--database path)))
          (old (and old-state (total-review--snapshot-path old-state dir)))
          (new (and snapshot-changed
@@ -244,6 +258,7 @@ committing the state.  DIRECTORY overrides the resolved database."
           (total-review--write-state
            path (list :version 2 :backend 'snapshot :path path
                       :snapshot (file-name-nondirectory snapshot)
+                      :tracked (if old-state (total-review--tracked-p old-state) tracked)
                       :flags flags)
            dir)
           (setq committed t)
@@ -293,9 +308,9 @@ Signal an error when Git cannot read the historical object."
        (kill-buffer buffer)
        (signal (car err) (cdr err))))))
 
-(defun total-review--git-state (path info flags)
+(defun total-review--git-state (path info flags &optional tracked)
   "Construct initial Git review state for PATH and committed INFO using FLAGS."
-  (list :version 2 :backend 'git :path path
+  (list :version 2 :backend 'git :path path :tracked tracked
         :git-root (plist-get info :root)
         :git-path (plist-get info :relative)
         :active (plist-get info :blob)
@@ -369,8 +384,10 @@ The old snapshot is deleted only after new state metadata is written."
                 (total-review--transfer flags (total-review--line-count)
                                         (total-review--hunks snapshot))))
       (when (buffer-live-p committed) (kill-buffer committed)))
-    (total-review--write-state path (total-review--git-state path info new-flags)
-                               directory)
+    (total-review--write-state
+     path (total-review--git-state path info new-flags
+                                  (total-review--tracked-p state))
+     directory)
     (ignore-errors (delete-file snapshot))))
 
 (defun total-review--line-map (old-count new-count hunks)
@@ -523,14 +540,23 @@ updated to match the buffer as before.  Changed Git lines are marked ?-."
   (let* ((path (total-review--path))
          (directory (total-review--database path))
          (state (total-review--load path directory)))
-    (unless state
-      (user-error "File is not tracked in profile %s" (total-review--profile-label)))
+    (setq total-review--new-state nil)
     (let ((info (total-review--git-info path)))
+      (when (and (not state) info)
+        (setq state (total-review--initial-git-state path info nil)
+              total-review--new-state state))
       (when (and (eq (plist-get state :backend) 'snapshot) info)
         (total-review--snapshot-to-git path state info directory)
         (setq state (total-review--load path directory)))
-      (if (eq (plist-get state :backend) 'git)
-          (total-review--git-sync path state directory info)
+      (cond
+       ((eq (plist-get state :backend) 'git)
+        (total-review--git-sync path state directory info))
+       ((not state)
+        (setq total-review--base-flags (make-string (total-review--line-count) ?0)
+              total-review--status total-review--base-flags
+              total-review--mapping nil)
+        total-review--status)
+       (t
         (let* ((snapshot (total-review--snapshot-path state directory))
                (old-flags (plist-get state :flags))
                (new-count (total-review--line-count))
@@ -549,7 +575,7 @@ updated to match the buffer as before.  Changed Git lines are marked ?-."
             (setq total-review--status flags
                   total-review--base-flags flags
                   total-review--mapping nil)
-            flags))))))
+            flags)))))))
 
 (defun total-review--format-progress-counts (reviewed total)
   "Format REVIEWED / TOTAL baseline progress consistently."
@@ -619,7 +645,7 @@ Preserve overlays cleared by edits; do not synchronize review data."
   (total-review--clear-highlights))
 
 (defun total-review--after-save ()
-  "Refresh the current tracked buffer after saving."
+  "Refresh the current review buffer after saving."
   (condition-case err
       (total-review-refresh)
     (error (message "Total Review refresh failed: %s"
@@ -627,14 +653,15 @@ Preserve overlays cleared by edits; do not synchronize review data."
 
 ;;;###autoload
 (define-minor-mode total-review-mode
-  "Highlight unreviewed source lines in this tracked buffer.
+  "Highlight unreviewed source lines in this file buffer.
 Highlights are cleared after edits and rebuilt on save or refresh."
   :lighter " Review"
   (if total-review-mode
       (condition-case err
           (progn
             (total-review-refresh)
-            (setq total-review--wanted t)
+            (unless total-review--automatic-mode
+              (setq total-review--wanted t))
             (add-hook 'after-change-functions #'total-review--after-edit nil t)
             (add-hook 'after-save-hook #'total-review--after-save nil t))
         (error
@@ -650,12 +677,13 @@ Highlights are cleared after edits and rebuilt on save or refresh."
     (total-review--clear-highlights)))
 
 (defun total-review--turn-on ()
-  "Enable highlighting for a tracked local file, if applicable."
+  "Enable highlighting for a local file with saved review data."
   (when (and buffer-file-name
              (not (file-remote-p buffer-file-name))
              (file-regular-p buffer-file-name)
              (total-review--load (file-truename buffer-file-name)))
-    (total-review-mode 1)))
+    (let ((total-review--automatic-mode t))
+      (total-review-mode 1))))
 
 ;;;###autoload
 (define-globalized-minor-mode global-total-review-mode
@@ -663,42 +691,51 @@ Highlights are cleared after edits and rebuilt on save or refresh."
   :group 'total-review)
 
 (defun total-review--activate-file (path)
-  "Activate highlights in a visiting buffer for newly tracked PATH."
+  "Activate highlights in a visiting buffer for PATH if requested."
   (let ((buffer (find-buffer-visiting path)))
     (when buffer
       (with-current-buffer buffer
         (when (and (or global-total-review-mode total-review--wanted)
                    (not total-review-mode))
-          (total-review-mode 1))))))
+          (let ((total-review--automatic-mode t))
+            (total-review-mode 1)))))))
+
+(defun total-review--initial-git-state (path info tracked)
+  "Create empty review bits for PATH at committed INFO, without writing."
+  (let ((committed (total-review--git-blob-buffer
+                    (plist-get info :root) (plist-get info :blob))))
+    (unwind-protect
+        (total-review--git-state
+         path info (with-current-buffer committed
+                     (make-string (total-review--line-count) ?0)) tracked)
+      (kill-buffer committed))))
+
+(defun total-review--initialize (path directory tracked)
+  "Write a fresh review state for PATH in DIRECTORY with TRACKED status.
+The caller is responsible for removing any superseded snapshot."
+  (let ((info (total-review--git-info path)))
+    (if info
+        (total-review--write-state
+         path (total-review--initial-git-state path info tracked) directory)
+      (let ((buffer (find-buffer-visiting path)))
+        (if buffer
+            (with-current-buffer buffer
+              (total-review--save path (make-string (total-review--line-count) ?0)
+                                  nil t directory tracked))
+          (with-temp-buffer
+            (insert-file-contents path)
+            (total-review--save path (make-string (total-review--line-count) ?0)
+                                nil t directory tracked)))))))
 
 (defun total-review--track-path (file)
-  "Track local FILE if not tracked, using HEAD when available.
-A file not committed in Git uses a private snapshot fallback."
+  "Include local FILE in project-wide review, preserving review history."
   (let* ((path (total-review--path file))
-         (directory (total-review--database path)))
-    (unless (total-review--load path directory)
-      (let ((info (total-review--git-info path)))
-        (if info
-            (let ((committed (total-review--git-blob-buffer
-                              (plist-get info :root) (plist-get info :blob))))
-              (unwind-protect
-                  (total-review--write-state
-                   path (total-review--git-state
-                         path info (with-current-buffer committed
-                                     (make-string (total-review--line-count) ?0)))
-                   directory)
-                (kill-buffer committed)))
-          (let ((buffer (find-buffer-visiting path)))
-            (if buffer
-                (with-current-buffer buffer
-                  (total-review--save
-                   path (make-string (total-review--line-count) ?0)
-                   nil t directory))
-              (with-temp-buffer
-                (insert-file-contents path)
-                (total-review--save
-                 path (make-string (total-review--line-count) ?0)
-                 nil t directory))))))
+         (directory (total-review--database path))
+         (state (total-review--load path directory)))
+    (unless (total-review--tracked-p state)
+      (if state
+          (total-review--write-state path (plist-put state :tracked t) directory)
+        (total-review--initialize path directory t))
       (total-review--activate-file path)
       t)))
 
@@ -712,14 +749,17 @@ A file not committed in Git uses a private snapshot fallback."
       (message "Total Review: already tracking %s" path))
     (when total-review-mode (total-review-refresh))))
 
-(defun total-review--forget-state (path state directory)
-  "Discard review STATE for PATH in DIRECTORY, without changing the source.
-Also turn off pending-line highlighting in any buffer visiting PATH."
+(defun total-review--delete-state-files (path state directory)
+  "Delete review STATE for PATH in DIRECTORY, without changing the source."
   ;; Delete metadata first so a failed snapshot deletion can only leave an
   ;; orphaned snapshot, not metadata pointing at a missing snapshot.
   (delete-file (total-review--state-path path directory))
   (when (eq (plist-get state :backend) 'snapshot)
-    (delete-file (total-review--snapshot-path state directory)))
+    (delete-file (total-review--snapshot-path state directory))))
+
+(defun total-review--forget-state (path state directory)
+  "Discard STATE for deleted PATH and turn off its visiting highlights."
+  (total-review--delete-state-files path state directory)
   (let ((buffer (find-buffer-visiting path)))
     (when buffer
       (with-current-buffer buffer
@@ -733,22 +773,120 @@ Also turn off pending-line highlighting in any buffer visiting PATH."
 
 ;;;###autoload
 (defun total-review-untrack ()
-  "Stop tracking the current file in the active review profile.
-After confirmation, delete its review state and snapshot, but never
-modify the source file or data belonging to other profiles."
+  "Exclude the current file from project-wide review, preserving its history."
   (interactive)
   (let* ((path (total-review--path))
          (directory (total-review--database path))
          (state (total-review--load path directory)))
-    (unless state
+    (unless (total-review--tracked-p state)
       (user-error "File is not tracked in profile %s"
                   (total-review--profile-label)))
+    (total-review--write-state path (plist-put state :tracked nil) directory)
+    (message "Total Review: stopped tracking %s" path)
+    t))
+
+(defun total-review--read-forget-files ()
+  "Read one or more paths with saved state in the current review scope."
+  (let* ((scope (total-review--scope))
+         (directory (plist-get scope :directory))
+         (root (plist-get scope :root))
+         (candidates
+          (when (file-directory-p directory)
+            (mapcar
+             (lambda (file)
+               (let* ((state (total-review--read-state-file file directory))
+                      (path (plist-get state :path)))
+                 (cons (if root (file-relative-name path root) path) path)))
+             (directory-files directory t "\\.state\\'" t)))))
+    (unless candidates
+      (user-error "No saved Total Review state in this scope"))
+    (let ((crm-separator crm-separator)
+          (separator "|"))
+      ;; CRM cannot split a candidate containing its separator.  Choose a
+      ;; different literal separator if any filename contains the usual one.
+      (when (cl-some (lambda (entry) (string-match-p crm-separator (car entry)))
+                     candidates)
+        (while (cl-some (lambda (entry) (string-match-p (regexp-quote separator)
+                                                       (car entry)))
+                        candidates)
+          (setq separator (concat separator "|")))
+        (setq crm-separator (regexp-quote separator)))
+      (let* ((names (completing-read-multiple
+                     (if (equal crm-separator (regexp-quote separator))
+                         (format "Forget review history (separate with %s): " separator)
+                       "Forget review history for files: ")
+                     (sort (mapcar #'car candidates) #'string-lessp) nil t))
+             (paths (mapcar (lambda (name) (cdr (assoc name candidates))) names)))
+        (unless paths (user-error "No files selected"))
+        (delete-dups paths)))))
+
+(defun total-review--reset-stored-state (path state directory)
+  "Reset tracked STATE for PATH without requiring the source to exist."
+  (if (eq (plist-get state :backend) 'git)
+      (let ((version (total-review--git-version state (plist-get state :active))))
+        (setq version (plist-put version :flags
+                                 (make-string (length (plist-get version :flags)) ?0)))
+        (setq state (plist-put state :versions (list version))))
+    (setq state (plist-put state :flags
+                           (make-string (length (plist-get state :flags)) ?0))))
+  (total-review--write-state path state directory))
+
+(defun total-review--forget-path (path state directory)
+  "Reset review history for PATH, preserving its tracking status."
+  (let* ((exists (file-regular-p path))
+         (git (eq (plist-get state :backend) 'git))
+         (info (and exists git (total-review--git-info path)))
+         (available (and exists (or (not git) info)))
+         (buffer (find-buffer-visiting path)))
+    (cond
+     ((not (total-review--tracked-p state))
+      (total-review--delete-state-files path state directory))
+     (available
+      ;; Commit the replacement before deleting any old snapshot.
+      (total-review--initialize path directory t)
+      (when (eq (plist-get state :backend) 'snapshot)
+        (delete-file (total-review--snapshot-path state directory))))
+     (t
+      ;; Missing tracked paths remain tracked, but all marks are forgotten.
+      (total-review--reset-stored-state path state directory)))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (setq total-review--status nil
+              total-review--base-flags nil
+              total-review--mapping nil
+              total-review--new-state nil)
+        (total-review--clear-highlights)
+        (when (and available total-review-mode)
+          (total-review--draw (total-review--sync)))))))
+
+;;;###autoload
+(defun total-review-forget (&optional paths)
+  "Discard all review history for selected PATHS after confirmation.
+Interactively select one or more saved files in the current review scope.
+With a prefix argument, operate on the current file instead.
+When called from Lisp with no PATHS, operate on the current file.
+Keep tracking status and leave all source files untouched."
+  (interactive (list (if current-prefix-arg
+                         (list (total-review--path))
+                       (total-review--read-forget-files))))
+  (let* ((paths (delete-dups (copy-sequence (or paths (list (total-review--path))))))
+         (directory (total-review--database))
+         (entries (mapcar
+                   (lambda (path)
+                     (let ((state (total-review--load path directory)))
+                       (unless state
+                         (user-error "No saved Total Review state for %s" path))
+                       (cons path state)))
+                   paths)))
     (when (yes-or-no-p
-           (format "Discard Total Review progress for %s in profile %s? "
-                   (abbreviate-file-name path)
+           (format "Forget all Total Review progress for %s in profile %s? "
+                   (if (= (length paths) 1)
+                       (abbreviate-file-name (car paths))
+                     (format "%d files" (length paths)))
                    (total-review--profile-label)))
-      (total-review--forget-state path state directory)
-      (message "Total Review: stopped tracking %s" path)
+      (dolist (entry entries)
+        (total-review--forget-path (car entry) (cdr entry) directory))
+      (message "Total Review: forgot review history for %d file(s)" (length paths))
       t)))
 
 ;;;###autoload
@@ -771,8 +909,7 @@ Explicitly selected files bypass the automatic project-file filter."
 ;;;###autoload
 (defun total-review-untrack-dired ()
   "Untrack Dired's marked files, or the file at point.
-Ask once before discarding review data for tracked files.  Never
-modify the source files or review data in other profiles."
+Preserve review history and never modify the source files or other profiles."
   (interactive)
   (require 'dired)
   (unless (derived-mode-p 'dired-mode)
@@ -785,18 +922,15 @@ modify the source files or review data in other profiles."
             (push path seen)
             (let* ((directory (total-review--database path))
                    (state (total-review--load path directory)))
-              (when state
+              (when (total-review--tracked-p state)
                 (push (list path state directory) tracked)))))))
     (if (null tracked)
         (message "Total Review: no marked files are tracked in profile %s"
                  (total-review--profile-label))
-      (when (yes-or-no-p
-             (format "Discard Total Review progress for %d marked file(s) in profile %s? "
-                     (length tracked) (total-review--profile-label)))
-        (dolist (entry tracked)
-          (pcase-let ((`(,path ,state ,directory) entry))
-            (total-review--forget-state path state directory)))
-        (message "Total Review: stopped tracking %d file(s)" (length tracked))))))
+      (dolist (entry tracked)
+        (pcase-let ((`(,path ,state ,directory) entry))
+          (total-review--write-state path (plist-put state :tracked nil) directory)))
+      (message "Total Review: stopped tracking %d file(s)" (length tracked)))))
 
 (defconst total-review--binary-extensions
   '("png" "jpg" "jpeg" "gif" "webp" "ico" "bmp" "tif" "tiff"
@@ -959,18 +1093,20 @@ If the selection has no reviewable lines, do nothing silently."
                     (aset baseline old value)
                     (aset working i value)
                     (cl-incf reviewable))))
-    (when (> reviewable 0)
-      (if (eq (plist-get state :backend) 'git)
-          (let* ((blob (plist-get state :active))
-                 (version (total-review--git-version state blob)))
+    (when (and (> reviewable 0) (or state (= value ?1)))
+      (let ((target (or state total-review--new-state)))
+        (cond
+         ((eq (plist-get target :backend) 'git)
+          (let* ((blob (plist-get target :active))
+                 (version (total-review--git-version target blob)))
             (unless version (error "Active Git review version missing"))
             (setf (plist-get version :flags) baseline)
-            ;; VERSION is shared with STATE's :versions list.
-            (total-review--write-state path state directory))
-        (total-review--write-state
-         path (list :version 2 :backend 'snapshot :path path
-                    :snapshot (plist-get state :snapshot) :flags baseline)
-         directory)))
+            (total-review--write-state path target directory)))
+         (state
+          (total-review--write-state path (plist-put state :flags baseline) directory))
+         (t
+          (total-review--save path baseline nil t directory))))
+      (unless state (total-review--activate-file path)))
     (setq total-review--status working
           total-review--base-flags baseline)
     (total-review--draw working)
@@ -1037,17 +1173,18 @@ Deactivate the region after successful completion."
 
 ;;;###autoload
 (defun total-review-progress ()
-  "Display baseline review progress for the current tracked file."
+  "Display baseline review progress for the current file."
   (interactive)
   (total-review--sync)
   (message "Total Review: %s"
            (total-review--format-progress total-review--base-flags)))
 
 (defun total-review--enumerate (directory)
-  "List tracked files in DIRECTORY; forget deleted snapshot-backed files.
+  "List tracked files in DIRECTORY; forget deleted tracked snapshot files.
 Return :paths, :errors and :forgotten.  Missing Git-backed paths are
-retained to protect review states across branch switches.  An inaccessible
-parent directory is not evidence that a snapshot-backed file was deleted."
+silently omitted, retaining their review states across branch switches.
+Untracked records are not considered.  An inaccessible parent directory
+is not evidence that a snapshot-backed file was deleted."
   (let (paths errors (forgotten 0))
     (when (file-directory-p directory)
       (dolist (file (directory-files directory t "\\.state\\'" t))
@@ -1055,14 +1192,13 @@ parent directory is not evidence that a snapshot-backed file was deleted."
             (let* ((state (total-review--read-state-file file directory))
                    (path (plist-get state :path)))
               (cond
+               ((not (total-review--tracked-p state)) nil)
                ((file-exists-p path)
                 (push path paths))
                ((eq (plist-get state :backend) 'git)
-                ;; A branch switch may remove this path.  Never delete its
-                ;; committed review history based on worktree absence.
-                (push (format "%s: missing from worktree; Git review state preserved"
-                              path)
-                      errors))
+                ;; A branch switch may remove this path.  Keep its state,
+                ;; but do not count it as a file or a processing error.
+                nil)
                ((file-accessible-directory-p (file-name-directory path))
                 (total-review--forget-state path state directory)
                 (cl-incf forgotten))
@@ -1206,7 +1342,7 @@ snapshot for other files, even when visiting buffers have unsaved edits."
         (insert (total-review--format-progress-counts reviewed total) "\n")
         (when (or (> (or (plist-get stats :working-changed) 0) 0)
                   (> (or (plist-get stats :baseline-hidden) 0) 0))
-          (insert (format "Working changes: %d new/modified buffer lines, %d committed lines absent/modified\n"
+          (insert (format "Uncommitted changes: %d insertions, %d deletions\n"
                           (or (plist-get stats :working-changed) 0)
                           (or (plist-get stats :baseline-hidden) 0))))
         (insert "\n")
@@ -1259,17 +1395,19 @@ snapshot for other files, even when visiting buffers have unsaved edits."
       (with-current-buffer buffer
         (when buffer-file-name
           (when total-review-mode (total-review-mode -1))
-          (when (and (or total-review--wanted global-total-review-mode)
-                     (not (file-remote-p buffer-file-name))
+          (when (and (not (file-remote-p buffer-file-name))
                      (file-regular-p buffer-file-name)
-                     (total-review--load (file-truename buffer-file-name)))
-            (total-review-mode 1)))))))
+                     (or total-review--wanted
+                         (and global-total-review-mode
+                              (total-review--load (file-truename buffer-file-name)))))
+            (let ((total-review--automatic-mode t))
+              (total-review-mode 1))))))))
 
 ;;;###autoload
 (defun total-review-switch-profile (name)
   "Switch to review profile NAME, updating already open review buffers.
 NAME is a string, for example default or first-pass.  New names are
-created when tracking the first file.  Each profile maintains its own
+created when tracking or marking the first file.  Each profile maintains its own
 databases per project and for non-project files."
   (interactive
    (list (completing-read "Total Review profile (default or name): "
