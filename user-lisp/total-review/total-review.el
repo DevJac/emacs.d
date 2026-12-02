@@ -1,6 +1,6 @@
 ;;; total-review.el --- Track line review coverage against committed or saved text  -*- lexical-binding: t; -*-
 
-;; Version: 0.3.8
+;; Version: 0.3.9
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
@@ -76,6 +76,12 @@ without changing syntax highlighting or the text background."
 
 (defvar-local total-review--mapping nil
   "Vector mapping working-line indices to committed-line indices, or nil.")
+
+(defvar-local total-review--git-backed-p nil
+  "Non-nil when the last synchronization identified a Git baseline.")
+
+(defvar-local total-review--refresh-timer nil
+  "Pending one-shot idle refresh timer for this buffer, or nil.")
 
 (defvar-local total-review--wanted nil
   "Non-nil if highlighting was explicitly requested in this buffer.")
@@ -533,49 +539,54 @@ Only unchanged lines keep their review status."
               (aref old-flags (+ old-processed j)))))
     new-flags))
 
-(defun total-review--sync ()
+(defun total-review--sync (&optional git-only)
   "Reconcile the current buffer with its review baseline; return working flags.
 Git baselines are immutable committed versions; snapshot baselines are
-updated to match the buffer as before.  Changed Git lines are marked ?-."
+updated to match the buffer as before.  Changed Git lines are marked ?-.
+If GIT-ONLY is non-nil and no committed baseline is available, return nil
+without synchronizing a snapshot."
   (let* ((path (total-review--path))
          (directory (total-review--database path))
          (state (total-review--load path directory)))
     (setq total-review--new-state nil)
     (let ((info (total-review--git-info path)))
-      (when (and (not state) info)
-        (setq state (total-review--initial-git-state path info nil)
-              total-review--new-state state))
-      (when (and (eq (plist-get state :backend) 'snapshot) info)
-        (total-review--snapshot-to-git path state info directory)
-        (setq state (total-review--load path directory)))
-      (cond
-       ((eq (plist-get state :backend) 'git)
-        (total-review--git-sync path state directory info))
-       ((not state)
-        (setq total-review--base-flags (make-string (total-review--line-count) ?0)
-              total-review--status total-review--base-flags
-              total-review--mapping nil)
-        total-review--status)
-       (t
-        (let* ((snapshot (total-review--snapshot-path state directory))
-               (old-flags (plist-get state :flags))
-               (new-count (total-review--line-count))
-               (old-count (with-temp-buffer
-                            (insert-file-contents snapshot)
-                            (total-review--line-count))))
-          (unless (= (length old-flags) old-count)
-            (error "Review snapshot and flags disagree; refusing to overwrite"))
-          (let* ((hunks (total-review--hunks snapshot))
-                 (flags (if hunks
-                            (total-review--transfer old-flags new-count hunks)
-                          old-flags)))
-            (unless (= (length flags) new-count)
-              (error "Review status length does not match current buffer"))
-            (when hunks (total-review--save path flags state t directory))
-            (setq total-review--status flags
-                  total-review--base-flags flags
-                  total-review--mapping nil)
-            flags)))))))
+      (setq total-review--git-backed-p
+            (or (and info t) (eq (plist-get state :backend) 'git)))
+      (when (or info (not git-only))
+        (when (and (not state) info)
+          (setq state (total-review--initial-git-state path info nil)
+                total-review--new-state state))
+        (when (and (eq (plist-get state :backend) 'snapshot) info)
+          (total-review--snapshot-to-git path state info directory)
+          (setq state (total-review--load path directory)))
+        (cond
+         ((eq (plist-get state :backend) 'git)
+          (total-review--git-sync path state directory info))
+         ((not state)
+          (setq total-review--base-flags (make-string (total-review--line-count) ?0)
+                total-review--status total-review--base-flags
+                total-review--mapping nil)
+          total-review--status)
+         (t
+          (let* ((snapshot (total-review--snapshot-path state directory))
+                 (old-flags (plist-get state :flags))
+                 (new-count (total-review--line-count))
+                 (old-count (with-temp-buffer
+                              (insert-file-contents snapshot)
+                              (total-review--line-count))))
+            (unless (= (length old-flags) old-count)
+              (error "Review snapshot and flags disagree; refusing to overwrite"))
+            (let* ((hunks (total-review--hunks snapshot))
+                   (flags (if hunks
+                              (total-review--transfer old-flags new-count hunks)
+                            old-flags)))
+              (unless (= (length flags) new-count)
+                (error "Review status length does not match current buffer"))
+              (when hunks (total-review--save path flags state t directory))
+              (setq total-review--status flags
+                    total-review--base-flags flags
+                    total-review--mapping nil)
+              flags))))))))
 
 (defun total-review--format-progress-counts (reviewed total)
   "Format REVIEWED / TOTAL baseline progress consistently."
@@ -594,8 +605,15 @@ updated to match the buffer as before.  Changed Git lines are marked ?-."
     (widen)
     (remove-overlays (point-min) (point-max) 'total-review-overlay t)))
 
+(defun total-review--cancel-refresh-timer ()
+  "Cancel this buffer's pending idle refresh, if any."
+  (when total-review--refresh-timer
+    (cancel-timer total-review--refresh-timer)
+    (setq total-review--refresh-timer nil)))
+
 (defun total-review--draw (flags)
   "Highlight runs of unreviewed lines according to FLAGS."
+  (total-review--cancel-refresh-timer)
   (total-review--clear-highlights)
   (when total-review-mode
     (save-excursion
@@ -623,7 +641,7 @@ updated to match the buffer as before.  Changed Git lines are marked ?-."
 
 (defun total-review--refresh-pending-faces (&rest _)
   "Recolor pending overlays after a theme change.
-Preserve overlays cleared by edits; do not synchronize review data."
+Do not change overlay positions or synchronize review data."
   (dolist (buffer (buffer-list))
     (with-current-buffer buffer
       (when total-review-mode
@@ -637,12 +655,34 @@ Preserve overlays cleared by edits; do not synchronize review data."
 (add-hook 'enable-theme-functions #'total-review--refresh-pending-faces)
 (add-hook 'disable-theme-functions #'total-review--refresh-pending-faces)
 
+(defun total-review--idle-refresh (buffer)
+  "Silently refresh Git-backed highlighting in BUFFER after edits."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (total-review--cancel-refresh-timer)
+      (when (and total-review-mode total-review--git-backed-p
+                 buffer-file-name (file-regular-p buffer-file-name))
+        (condition-case err
+            (let* ((inhibit-message t)
+                   (message-log-max nil)
+                   (flags (total-review--sync t)))
+              (if flags
+                  (total-review--draw flags)
+                (total-review--clear-highlights)))
+          (error (message "Total Review idle refresh failed: %s"
+                          (error-message-string err))))))))
+
 (defun total-review--after-edit (&rest _)
-  "Clear stale overlays after edits, until the next refresh or save."
+  "Invalidate cached review data, retaining overlays until refreshed.
+Only Git-backed files are refreshed automatically during editing."
   (setq total-review--status nil
         total-review--base-flags nil
         total-review--mapping nil)
-  (total-review--clear-highlights))
+  (when (and total-review-mode total-review--git-backed-p
+             (not total-review--refresh-timer))
+    (setq total-review--refresh-timer
+          (run-with-idle-timer 0.3 nil #'total-review--idle-refresh
+                               (current-buffer)))))
 
 (defun total-review--after-save ()
   "Refresh the current review buffer after saving."
@@ -654,7 +694,8 @@ Preserve overlays cleared by edits; do not synchronize review data."
 ;;;###autoload
 (define-minor-mode total-review-mode
   "Highlight unreviewed source lines in this file buffer.
-Highlights are cleared after edits and rebuilt on save or refresh."
+Overlays follow edits and are rebuilt on save or refresh.  Git-backed
+files are also refreshed automatically after 0.3 seconds of idle time."
   :lighter " Review"
   (if total-review-mode
       (condition-case err
@@ -663,12 +704,18 @@ Highlights are cleared after edits and rebuilt on save or refresh."
             (unless total-review--automatic-mode
               (setq total-review--wanted t))
             (add-hook 'after-change-functions #'total-review--after-edit nil t)
-            (add-hook 'after-save-hook #'total-review--after-save nil t))
+            (add-hook 'after-save-hook #'total-review--after-save nil t)
+            (add-hook 'kill-buffer-hook #'total-review--cancel-refresh-timer nil t)
+            (add-hook 'change-major-mode-hook #'total-review--cancel-refresh-timer nil t))
         (error
          (setq total-review-mode nil)
          (signal (car err) (cdr err))))
     (remove-hook 'after-change-functions #'total-review--after-edit t)
     (remove-hook 'after-save-hook #'total-review--after-save t)
+    (remove-hook 'kill-buffer-hook #'total-review--cancel-refresh-timer t)
+    (remove-hook 'change-major-mode-hook #'total-review--cancel-refresh-timer t)
+    (total-review--cancel-refresh-timer)
+    (setq total-review--git-backed-p nil)
     (unless total-review--switching-profile
       (setq total-review--wanted nil))
     (setq total-review--status nil
@@ -855,6 +902,7 @@ The caller is responsible for removing any superseded snapshot."
               total-review--base-flags nil
               total-review--mapping nil
               total-review--new-state nil)
+        (total-review--cancel-refresh-timer)
         (total-review--clear-highlights)
         (when (and available total-review-mode)
           (total-review--draw (total-review--sync)))))))
@@ -1052,6 +1100,7 @@ Show the skipped file names and reasons in a separate buffer."
 (defun total-review-refresh ()
   "Map the current file against its baseline and repaint highlights."
   (interactive)
+  (total-review--cancel-refresh-timer)
   (let ((flags (total-review--sync)))
     (total-review--draw flags)
     (when (called-interactively-p 'interactive)

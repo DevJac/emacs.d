@@ -813,19 +813,29 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
       (kill-buffer buffer))))
 
 (ert-deftest total-review-pending-face-theme-refresh-after-edit ()
-  "A theme change must not recreate highlights cleared by edits."
-  (let ((buffer (generate-new-buffer " *total-review-edit-test*")))
-    (unwind-protect
-        (with-current-buffer buffer
-          (insert "unreviewed\n")
-          (setq-local total-review-mode t)
-          (cl-letf (((symbol-function 'total-review--pending-face)
-                     (lambda () '(:underline t))))
-            (total-review--draw "0"))
-          (total-review--after-edit)
-          (total-review--refresh-pending-faces 'changed-theme)
-          (should-not (overlays-in (point-min) (point-max))))
-      (kill-buffer buffer))))
+  "Edits retain existing overlays, and theme changes recolor them in place."
+  (with-temp-buffer
+    (insert "unreviewed\n")
+    (setq-local total-review-mode t)
+    (cl-letf (((symbol-function 'total-review--pending-face)
+               (lambda () '(:underline t))))
+      (total-review--draw "0"))
+    (let ((overlay (car (overlays-in (point-min) (point-max)))))
+      (should overlay)
+      (setq total-review--status "0"
+            total-review--base-flags "0"
+            total-review--mapping [0])
+      (total-review--after-edit)
+      (should-not total-review--status)
+      (should-not total-review--base-flags)
+      (should-not total-review--mapping)
+      (should-not total-review--refresh-timer)
+      (cl-letf (((symbol-function 'total-review--pending-face)
+                 (lambda () '(:underline "#eeeeee"))))
+        (total-review--refresh-pending-faces 'changed-theme))
+      (should (eq overlay (car (overlays-in (point-min) (point-max)))))
+      (should (equal (overlay-get overlay 'face)
+                     '(:underline "#eeeeee"))))))
 
 (ert-deftest total-review-report-layout-and-totals ()
   "Show tracked-file count first and a percentage-free totals row last."
@@ -932,6 +942,160 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
                            "-c" "user.email=total-review@example.invalid"
                            "-c" "commit.gpgsign=false"
                            "commit" "-q" "-m" message))
+
+(ert-deftest total-review-git-idle-refresh-retains-and-rebuilds-overlays ()
+  "Coalesce edits, preserve overlays until idle, and refresh the right buffer."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write
+                  (expand-file-name "sample.el" root) "a\nb\nc\n"))
+           buffer timer state)
+      (total-review-tests--git-commit root "initial")
+      (setq buffer (find-file-noselect path))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (total-review-track)
+              (total-review-mode 1)
+              (goto-char (point-min))
+              (total-review-mark)
+              (setq state (total-review--load path))
+              (let ((overlay (car (overlays-at 3))))
+                (should (overlay-get overlay 'total-review-overlay))
+                (goto-char (point-min))
+                (insert "new\n")
+                (setq timer total-review--refresh-timer)
+                (should (timerp timer))
+                (should (eq (overlay-buffer overlay) buffer))
+                (should (= (overlay-start overlay) 7))
+                (should-not total-review--status)
+                (forward-line 1)
+                (insert "modified-")
+                (should (eq timer total-review--refresh-timer))
+                (should (eq (overlay-buffer overlay) buffer))))
+            ;; Invoke the actual callback deterministically, as if Emacs had
+            ;; become idle while visiting another buffer.
+            (with-temp-buffer
+              (let ((other (current-buffer)))
+                (total-review--idle-refresh buffer)
+                (should (eq (current-buffer) other))))
+            (with-current-buffer buffer
+              (should-not total-review--refresh-timer)
+              (should (equal total-review--status "-1-0"))
+              (should (equal total-review--base-flags "100"))
+              (should (equal (total-review--load path) state))
+              (goto-char (point-min))
+              (forward-line 2)
+              (should-not (cl-some (lambda (ov)
+                                     (overlay-get ov 'total-review-overlay))
+                                   (overlays-at (point))))
+              (forward-line 1)
+              (should (cl-some (lambda (ov)
+                                 (overlay-get ov 'total-review-overlay))
+                               (overlays-at (point))))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer))))))
+
+(ert-deftest total-review-git-idle-refresh-cancelled-on-redraw-and-disable ()
+  "Explicit refresh, saving, and disabling the mode cancel pending work."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write
+                  (expand-file-name "sample.el" root) "a\nb\n"))
+           buffer)
+      (total-review-tests--git-commit root "initial")
+      (setq buffer (find-file-noselect path))
+      (unwind-protect
+          (with-current-buffer buffer
+            (total-review-mode 1)
+            (goto-char (point-min))
+            (insert "new\n")
+            (should (timerp total-review--refresh-timer))
+            (total-review-refresh)
+            (should-not total-review--refresh-timer)
+            (should (equal total-review--status "-00"))
+            (insert "another\n")
+            (should (timerp total-review--refresh-timer))
+            (save-buffer)
+            (should-not total-review--refresh-timer)
+            (should (equal total-review--status "--00"))
+            (insert "third\n")
+            (should (timerp total-review--refresh-timer))
+            (total-review-mode -1)
+            (should-not total-review--refresh-timer)
+            (should-not (overlays-in (point-min) (point-max)))
+            ;; Edits no longer schedule work after the mode is disabled.
+            (insert "fourth\n")
+            (should-not total-review--refresh-timer))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer))))))
+
+(ert-deftest total-review-git-idle-refresh-cancelled-on-buffer-cleanup ()
+  "Killing a buffer or changing major mode cancels its pending timer."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write
+                  (expand-file-name "sample.el" root) "a\nb\n"))
+           buffer timer cancelled
+           (original-cancel (symbol-function 'cancel-timer)))
+      (total-review-tests--git-commit root "initial")
+      (setq buffer (find-file-noselect path))
+      (unwind-protect
+          (cl-letf (((symbol-function 'cancel-timer)
+                     (lambda (value)
+                       (push value cancelled)
+                       (funcall original-cancel value))))
+            (with-current-buffer buffer
+              (total-review-mode 1)
+              (insert "new\n")
+              (setq timer total-review--refresh-timer)
+              (should (timerp timer))
+              (fundamental-mode)
+              (should (memq timer cancelled))
+              (should-not total-review--refresh-timer)
+              (total-review-mode 1)
+              (insert "more\n")
+              (setq timer total-review--refresh-timer)
+              (should (timerp timer))
+              (set-buffer-modified-p nil))
+            (kill-buffer buffer)
+            (should (memq timer cancelled))
+            ;; A stale callback for a killed buffer is harmless.
+            (total-review--idle-refresh buffer))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer))))))
+
+(ert-deftest total-review-snapshot-edits-do-not-schedule-idle-refresh ()
+  "Snapshot review data remains unchanged until an explicit synchronization."
+  (total-review-tests--sandbox
+    (let* ((path (total-review-tests--write
+                  (expand-file-name "sample.el" total-review-tests--sources)
+                  "a\nb\n"))
+           (buffer (find-file-noselect path)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (total-review-track)
+            (total-review-mode 1)
+            (goto-char (point-min))
+            (total-review-mark)
+            (let ((state (total-review--load path)))
+              (insert "modified-")
+              (should-not total-review--refresh-timer)
+              (should-not total-review--git-backed-p)
+              (should (equal (total-review--load path) state))
+              ;; Even a stale Git-only callback cannot update a snapshot.
+              (setq total-review--git-backed-p t)
+              (total-review--idle-refresh buffer)
+              (should (equal (total-review--load path) state))
+              (should-not total-review--git-backed-p)
+              (save-buffer)
+              (should (equal total-review--base-flags "00"))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer))))))
 
 (ert-deftest total-review-git-lines-based-on-head-not-working-tree ()
   "Unsaved edits never change Git review bits or the baseline line count."

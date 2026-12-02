@@ -1,4 +1,4 @@
-# Total Review 0.3.8
+# Total Review 0.3.9
 
 Total Review is an experimental Emacs package for tracking which lines of a
 text file you have personally reviewed. It leaves source files untouched, uses
@@ -187,7 +187,20 @@ Unreviewed, unchanged lines have a subtle underline. By default its color is
 derived from the theme's `default` background (20% lighter for dark themes,
 20% darker for light themes). It does not replace syntax highlighting or text
 backgrounds, and theme changes recolor existing overlays. Changed working
-lines have no Total Review overlay.
+lines have no Total Review overlay after synchronization.
+
+During edits, existing overlays remain in place and follow the text. For
+Git-backed files, a one-shot timer automatically recalculates the highlighting
+after Emacs has been idle for 0.3 seconds. Multiple edits share a pending
+refresh; saving, manually refreshing, or otherwise redrawing the highlighting
+cancels the pending timer. Disabling the mode, changing major modes, or
+killing the buffer also cancels it. The refresh is silent on success.
+
+Overlays can be temporarily inaccurate between edits and a refresh. For
+snapshot-backed files, automatic idle refreshing is deliberately disabled:
+synchronizing a snapshot during editing could discard review marks for
+transient changes. Those files retain the existing save-based and explicit
+refresh behavior.
 
 To override the generated face, define `total-review-pending-face` before
 loading Total Review:
