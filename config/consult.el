@@ -17,6 +17,7 @@
    :preview-key '(:debounce 0.4 any)))
 (use-package corfu
   :ensure t
+  ;; :bind causes deferred loading, so we demand loading.
   :demand t
   :bind
   (:map corfu-map
