@@ -162,9 +162,7 @@ into the minibuffer."
   "Wrap at word boundaries."
   (interactive)
   (my/line-wrap-reset)
-  (toggle-word-wrap 1)
-  (setq-local visual-wrap-extra-indent 0)
-  (visual-wrap-prefix-mode 1))
+  (toggle-word-wrap 1))
 
 ;;;###autoload
 (defun my/line-wrap-word-indent ()
