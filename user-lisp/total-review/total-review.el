@@ -1,6 +1,6 @@
 ;;; total-review.el --- Track line review coverage against committed or saved text  -*- lexical-binding: t; -*-
 
-;; Version: 0.3.9
+;; Version: 0.4
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
@@ -15,8 +15,7 @@
 ;;
 ;; Tracking determines report scope, independently of saved review bits.
 ;; The database is central, per profile and project.  Git and GNU diff are
-;; required for Git-backed tracking.  This is an experimental package; back
-;; up review data while testing it.  Version 1 databases are not migrated.
+;; required for Git-backed tracking.  Version 1 databases are not migrated.
 
 ;;; Code:
 
@@ -907,6 +906,24 @@ The caller is responsible for removing any superseded snapshot."
         (when (and available total-review-mode)
           (total-review--draw (total-review--sync)))))))
 
+(defun total-review--confirm-forget (entries)
+  "Confirm and forget ENTRIES, each a (PATH STATE DIRECTORY) list.
+Return non-nil on completion, nil on cancellation or an empty list."
+  (if (null entries)
+      (progn (message "Total Review: no matching saved files in profile %s"
+                      (total-review--profile-label))
+             nil)
+    (when (yes-or-no-p
+           (format "Forget all Total Review progress for %s in profile %s? "
+                   (if (= (length entries) 1)
+                       (abbreviate-file-name (caar entries))
+                     (format "%d files" (length entries)))
+                   (total-review--profile-label)))
+      (dolist (entry entries)
+        (apply #'total-review--forget-path entry))
+      (message "Total Review: forgot review history for %d file(s)" (length entries))
+      t)))
+
 ;;;###autoload
 (defun total-review-forget (&optional paths)
   "Discard all review history for selected PATHS after confirmation.
@@ -924,18 +941,123 @@ Keep tracking status and leave all source files untouched."
                      (let ((state (total-review--load path directory)))
                        (unless state
                          (user-error "No saved Total Review state for %s" path))
-                       (cons path state)))
+                       (list path state directory)))
                    paths)))
-    (when (yes-or-no-p
-           (format "Forget all Total Review progress for %s in profile %s? "
-                   (if (= (length paths) 1)
-                       (abbreviate-file-name (car paths))
-                     (format "%d files" (length paths)))
-                   (total-review--profile-label)))
-      (dolist (entry entries)
-        (total-review--forget-path (car entry) (cdr entry) directory))
-      (message "Total Review: forgot review history for %d file(s)" (length paths))
-      t)))
+    (total-review--confirm-forget entries)))
+
+;;;###autoload
+(defun total-review-forget-dired ()
+  "Forget review history for Dired's marked files, or the file at point.
+Use each file's own review scope in the active profile.  Ignore files
+without saved state and preserve tracking status.  Confirm once."
+  (interactive)
+  (require 'dired)
+  (unless (derived-mode-p 'dired-mode)
+    (user-error "This command must be run in Dired"))
+  (let (entries seen)
+    (dolist (file (dired-get-marked-files))
+      (when (and (not (file-remote-p file)) (file-regular-p file))
+        (let ((path (file-truename file)))
+          (unless (member path seen)
+            (push path seen)
+            (let* ((directory (total-review--database path))
+                   (state (total-review--load path directory)))
+              (when state
+                (push (list path state directory) entries)))))))
+    (total-review--confirm-forget (nreverse entries))))
+
+(defun total-review--confirmed-missing-p (path)
+  "Return non-nil if local PATH is absent under an accessible directory.
+Walk upward through missing parent directories.  Do not treat an existing
+but inaccessible directory, or a dangling symbolic link, as absent."
+  (when (not (file-remote-p path))
+    (let ((candidate (directory-file-name path))
+          parent done missing)
+      (while (not done)
+        (setq parent (file-name-directory candidate))
+        (cond
+         ((or (file-exists-p candidate) (file-symlink-p candidate))
+          (setq done t))
+         ((or (not parent) (equal candidate (directory-file-name parent)))
+          (setq done t))
+         ((file-accessible-directory-p parent)
+          ;; A directory listing also distinguishes an absent entry from a
+          ;; present entry whose attributes cannot be read.
+          (setq missing (not (member (file-name-nondirectory candidate)
+                                     (directory-files parent nil nil t)))
+                done t))
+         ((or (file-exists-p (directory-file-name parent))
+              (file-symlink-p (directory-file-name parent)))
+          (setq done t))
+         (t (setq candidate (directory-file-name parent)))))
+      missing)))
+
+;;;###autoload
+(defun total-review-forget-missing-files ()
+  "Forget history for absent files in the current review scope.
+Include tracked and untracked records in the active profile.  Confirm
+once and preserve tracking status.  Do not infer deletion from an
+inaccessible directory."
+  (interactive)
+  (let ((directory (total-review--database)) entries)
+    (when (file-directory-p directory)
+      (dolist (file (directory-files directory t "\\.state\\'" t))
+        (let* ((state (total-review--read-state-file file directory))
+               (path (plist-get state :path)))
+          (when (total-review--confirmed-missing-p path)
+            (push (list path state directory) entries)))))
+    (total-review--confirm-forget (nreverse entries))))
+
+(defun total-review--project-reset-buffers (directory)
+  "Return open local file buffers associated with DIRECTORY.
+Include visiting buffers for missing paths whose metadata remains in
+DIRECTORY, even when project detection for their path no longer works."
+  (let (buffers)
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and buffer-file-name (not (file-remote-p buffer-file-name)))
+          (let ((path (file-truename buffer-file-name)))
+            (when (or (file-exists-p (total-review--state-path path directory))
+                      (and (file-regular-p path)
+                           (equal directory (total-review--database path))))
+              (push buffer buffers))))))
+    buffers))
+
+;;;###autoload
+(defun total-review-forget-project ()
+  "Delete the entire current project's database in the active profile.
+Discard tracking, review history and snapshots after confirmation.
+Disable review highlighting and cancel refreshes in affected buffers.
+Never operate on the global database or modify source files."
+  (interactive)
+  (let* ((scope (total-review--scope))
+         (directory (plist-get scope :directory))
+         (root (plist-get scope :root)))
+    (unless (eq (plist-get scope :kind) 'project)
+      (user-error "Total Review: not in a project"))
+    (when (file-symlink-p (directory-file-name directory))
+      (user-error "Refusing to delete a symbolic-link review database"))
+    (if (not (file-directory-p directory))
+        (message "Total Review: no saved database for this project")
+      (when (yes-or-no-p
+             (format "Delete ALL Total Review data and tracking for %s in profile %s? "
+                     (abbreviate-file-name root) (total-review--profile-label)))
+        (let ((buffers (total-review--project-reset-buffers directory)))
+          (delete-directory directory t)
+          (dolist (buffer buffers)
+            (when (buffer-live-p buffer)
+              (with-current-buffer buffer
+                (when total-review-mode (total-review-mode -1))
+                (total-review--cancel-refresh-timer)
+                (setq total-review--wanted nil
+                      total-review--status nil
+                      total-review--base-flags nil
+                      total-review--mapping nil
+                      total-review--new-state nil
+                      total-review--git-backed-p nil)
+                (total-review--clear-highlights)))))
+        (message "Total Review: deleted project database for %s" root)
+        t))))
 
 ;;;###autoload
 (defun total-review-track-dired ()
@@ -1187,25 +1309,38 @@ Deactivate the region after successful completion."
   (forward-line index)
   (recenter))
 
-;;;###autoload
-(defun total-review-next ()
-  "Jump to the next unreviewed line in the current file, wrapping around."
-  (interactive)
+(defun total-review--navigate (direction)
+  "Jump to a pending line in DIRECTION (1 forward, -1 backward)."
   (let* ((flags (total-review--sync))
          (n (length flags))
          (line (save-restriction (widen) (1- (line-number-at-pos))))
          (found nil))
     (when (zerop n) (user-error "File has no lines"))
+    ;; Point can be on the imaginary line after the final newline.
+    (when (>= line n)
+      (setq line (if (> direction 0) -1 n)))
     (let ((step 0))
       (while (and (< step n) (not found))
         (setq step (1+ step))
-        (let ((i (mod (+ line step) n)))
+        (let ((i (mod (+ line (* direction step)) n)))
           (when (= (aref flags i) ?0) (setq found i)))))
     (unless found
       (user-error "No unchanged pending lines in the buffer (%d pending in baseline)"
                   (cl-count ?0 total-review--base-flags)))
     (total-review--draw flags)
     (total-review--jump found)))
+
+;;;###autoload
+(defun total-review-next ()
+  "Jump to the next unreviewed line in the current file, wrapping around."
+  (interactive)
+  (total-review--navigate 1))
+
+;;;###autoload
+(defun total-review-previous ()
+  "Jump to the previous unreviewed line in the current file, wrapping around."
+  (interactive)
+  (total-review--navigate -1))
 
 ;;;###autoload
 (defun total-review-random ()
