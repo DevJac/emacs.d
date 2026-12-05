@@ -3,7 +3,7 @@
 (use-package gptel
   :ensure t
   :config
-  (setq gptel-model 'gpt-6.1-sol)
+  (setq gptel-model 'gpt-6.2-sol)
   (setq gptel-backend
         ;; We used to configure ChatGPT like this. We needed to pass
         ;; the custom request-params to enable ChatGPT-side web tools.
