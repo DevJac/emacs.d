@@ -5,9 +5,11 @@
 
 (require 'my-expreg)
 
-(add-to-list 'expreg-functions #'my/expreg--org-table-field)
-(add-to-list 'expreg-functions #'my/expreg--org-block)
-(setq-default expreg-functions expreg-functions)
+(add-hook 'org-mode-hook
+          (lambda ()
+            (make-local-variable 'expreg-functions)
+            (add-to-list 'expreg-functions
+                         #'my/expreg--org-element)))
 
 ;;; transient maps
 

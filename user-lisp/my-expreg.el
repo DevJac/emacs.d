@@ -1,42 +1,36 @@
 ;; -*- lexical-binding: t; -*-
 
-(declare-function expreg-contract "expreg")
 (declare-function expreg-expand "expreg")
-(declare-function outline-next-heading "outline")
-(declare-function outline-previous-heading "outline")
-(declare-function org-table-end-of-field "org-table")
-(declare-function org-table-beginning-of-field "org-table")
-(declare-function org-at-table-p "org-table")
+(declare-function expreg-contract "expreg")
+(declare-function org-element-type "org-element-ast")
+(declare-function org-element-context "org-element")
+(declare-function org-element-lineage "org-element-ast")
+(declare-function org-element-begin "org-element")
+(declare-function org-element-end "org-element")
+(declare-function org-element-contents-begin "org-element")
+(declare-function org-element-contents-end "org-element")
 
-(defun my/expreg--org-table-field ()
-  "Identify org table fields for expreg."
-  (when (org-at-table-p)
-    (save-excursion
-      (let ((beg (progn (org-table-beginning-of-field 0) (point)))
-            (end (progn (org-table-end-of-field 0) (point))))
-        (list `(org-table-field . ,(cons beg end)))))))
-
-(defun my/expreg--org-block ()
-  "Identify org blocks for expreg."
-  (save-match-data
-    (let* ((orig-point (point))
-           (case-fold-search t)
-           (lim-up (save-excursion (outline-previous-heading)))
-           (lim-down (save-excursion (outline-next-heading)))
-           (block-beg (save-excursion
-                        (when (search-backward "#+begin_" lim-up 'NOERROR)
-                          (forward-line 1)
-                          (point))))
-           (block-end (save-excursion
-                        (when (search-forward "#+end_" lim-down 'NOERROR)
-                          (beginning-of-line)
-                          (point)))))
-      (when (and
-             block-beg
-             block-end
-             (<= block-beg orig-point)
-             (<= orig-point block-end))
-        (list `(org-block . ,(cons block-beg block-end)))))))
+(defun my/expreg--org-element ()
+  "Return regions corresponding to Org syntax nodes."
+  (when (derived-mode-p 'org-mode)
+    (let ((nodes (org-element-lineage
+                  (org-element-context) nil t))
+          regions)
+      (dolist (node nodes)
+        (let ((type (org-element-type node))
+              (beg (org-element-begin node))
+              (end (org-element-end node))
+              (inner-beg (org-element-contents-begin node))
+              (inner-end (org-element-contents-end node)))
+          ;; outer region, matches |*bold text*|
+          (when (and beg end)
+            (push (cons type (cons beg end))
+                  regions))
+          ;; inner region, matches *|bold text|*
+          (when (and inner-beg inner-end)
+            (push (cons type (cons inner-beg inner-end))
+                  regions))))
+      regions)))
 
 ;;; transient maps
 
