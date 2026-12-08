@@ -1,21 +1,49 @@
-;;; total-review.el --- Track line review coverage against committed or saved text  -*- lexical-binding: t; -*-
+;;; total-review.el --- Total Reviews Instead of Total Rewrites -*- lexical-binding: t; -*-
 
-;; Version: 0.4
+;; Version: 0.4.1
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
 ;;; Commentary:
 ;;
-;; For Git-committed files, Total Review tracks review status per committed
-;; file version and maps those bits onto unchanged lines in the live buffer.
-;; Editing, saving and undoing cannot change the committed baseline.  Separate
-;; states for multiple committed versions allow branch-switch restoration.
-;; Files not present in HEAD use the earlier snapshot-based approach.
-;; Source files and the Git repository are never modified by Total Review.
+;; I used to rewrite projects just to get reacquainted with them.
+;; Now I do total reviews instead of total rewrites.
 ;;
-;; Tracking determines report scope, independently of saved review bits.
-;; The database is central, per profile and project.  Git and GNU diff are
-;; required for Git-backed tracking.  Version 1 databases are not migrated.
+;; Enable `total-review-mode' to highlight unreviewed lines. Use
+;; `total-review-mark-reviewed' to mark the lines as reviewed.
+;;
+;; Reviewing a file does not include it in reports. Use `total-review-track'
+;; to include it, then `total-review-report' to see your progress.
+;;
+;; For files committed to Git, only unchanged, committed lines can be
+;; marked as reviewed. For other files, total-review maintains its own
+;; snapshots to keep track of which lines have been reviewed.
+;;
+;; total-review never modifies the files being reviewed.
+;; All persistent review data is stored in `total-review-directory'.
+;;
+;; Alternate profiles can be created, all of which will be stored in
+;; the `total-review-directory'. A profile is essentially an alternate
+;; copy of the app and database. If, for some reason, you want a fresh
+;; total-review state without losing your old data, you can create a
+;; new profile.
+;;
+;; Overview of select functions (minus their total-review- prefix):
+;;
+;; mode - Highlight lines that have not been marked as reviewed
+;; track - Include the tracked file in reports
+;; track-project - Track all files in the project
+;; untrack - Stop including the file in reports
+;; report - See a report of tracked files and their reviewed lines
+;; mark-reviewed - Mark a line as reviewed
+;; mark-unreviewed - Mark a line as needing review
+;; random - Go to a random unreviewed line in the buffer
+;; random-project - Go to a random unreviewed line in the project
+;; *-dired - dired functions apply to files marked in dired
+;; forget - Delete review history for selected files, preserving tracking
+;; forget-project - Delete the entire project's review database
+;; switch-profile - Create or use an alternate named database
+;; forget-profile - Delete an entire profile's review database
 
 ;;; Code:
 
@@ -1023,6 +1051,20 @@ DIRECTORY, even when project detection for their path no longer works."
               (push buffer buffers))))))
     buffers))
 
+(defun total-review--reset-buffer (buffer)
+  "Clear review state and disable highlighting in BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when total-review-mode (total-review-mode -1))
+      (total-review--cancel-refresh-timer)
+      (setq total-review--wanted nil
+            total-review--status nil
+            total-review--base-flags nil
+            total-review--mapping nil
+            total-review--new-state nil
+            total-review--git-backed-p nil)
+      (total-review--clear-highlights))))
+
 ;;;###autoload
 (defun total-review-forget-project ()
   "Delete the entire current project's database in the active profile.
@@ -1045,17 +1087,7 @@ Never operate on the global database or modify source files."
         (let ((buffers (total-review--project-reset-buffers directory)))
           (delete-directory directory t)
           (dolist (buffer buffers)
-            (when (buffer-live-p buffer)
-              (with-current-buffer buffer
-                (when total-review-mode (total-review-mode -1))
-                (total-review--cancel-refresh-timer)
-                (setq total-review--wanted nil
-                      total-review--status nil
-                      total-review--base-flags nil
-                      total-review--mapping nil
-                      total-review--new-state nil
-                      total-review--git-backed-p nil)
-                (total-review--clear-highlights)))))
+            (total-review--reset-buffer buffer)))
         (message "Total Review: deleted project database for %s" root)
         t))))
 
@@ -1285,7 +1317,7 @@ If the selection has no reviewable lines, do nothing silently."
       (message "Total Review: %s" (total-review--format-progress baseline)))))
 
 ;;;###autoload
-(defun total-review-mark ()
+(defun total-review-mark-reviewed ()
   "Mark reviewable lines at point or in the region as reviewed.
 Silently skip lines changed relative to the committed baseline.
 Deactivate the region after successful completion."
@@ -1294,7 +1326,7 @@ Deactivate the region after successful completion."
   (deactivate-mark))
 
 ;;;###autoload
-(defun total-review-unmark ()
+(defun total-review-mark-unreviewed ()
   "Mark reviewable lines at point or in the region as unreviewed.
 Silently skip lines changed relative to the committed baseline.
 Deactivate the region after successful completion."
@@ -1606,6 +1638,56 @@ databases per project and for non-project files."
   (setq total-review-profile name)
   (total-review--refresh-open-buffers)
   (message "Total Review profile: %s" (total-review--profile-label)))
+
+(defun total-review--existing-profiles ()
+  "Return names of profiles that have a database directory on disk."
+  (delete-dups
+   (cl-remove-if-not
+    (lambda (name)
+      (let ((total-review-profile name))
+        (file-directory-p (total-review--profile-root))))
+    (total-review--known-profiles))))
+
+;;;###autoload
+(defun total-review-forget-profile (name)
+  "Delete all review data and tracking in profile NAME after confirmation.
+Select an existing profile, including default, with minibuffer completion.
+Delete all its project databases and its global database.  If NAME is the
+active profile, leave it selected but clear open-buffer review state,
+including highlighting and pending refresh timers.  Other profiles and
+source files are not modified."
+  (interactive
+   (let ((profiles (total-review--existing-profiles)))
+     (unless profiles (user-error "Total Review: no saved profiles"))
+     (list (completing-read "Forget Total Review profile: " profiles
+                            nil t nil nil
+                            (and (member total-review-profile profiles)
+                                 total-review-profile)))))
+  (let* ((directory (let ((total-review-profile name))
+                      (total-review--profile-root)))
+         (active (equal name total-review-profile)))
+    ;; Do not recursively delete through a symlink in the profile layout.
+    (when (or (file-symlink-p (directory-file-name directory))
+              (and (not (equal name "default"))
+                   (file-symlink-p
+                    (directory-file-name
+                     (file-name-directory (directory-file-name directory))))))
+      (user-error "Refusing to delete a symbolic-link review database"))
+    (if (not (file-directory-p directory))
+        (progn (message "Total Review: no saved database for profile %s" name)
+               nil)
+      (when (yes-or-no-p
+             (format "Delete ALL Total Review data and tracking for profile %s? "
+                     name))
+        (delete-directory directory t)
+        (when active
+          (dolist (buffer (buffer-list))
+            (with-current-buffer buffer
+              (when (or buffer-file-name total-review-mode
+                        total-review--refresh-timer)
+                (total-review--reset-buffer buffer)))))
+        (message "Total Review: deleted profile database for %s" name)
+        t))))
 
 (provide 'total-review)
 ;;; total-review.el ends here

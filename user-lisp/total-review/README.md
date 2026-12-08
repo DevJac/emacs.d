@@ -1,4 +1,4 @@
-# Total Review 0.4
+# Total Review 0.4.1
 
 Total Review is an Emacs package for tracking which lines of a
 text file you have personally reviewed. It leaves source files untouched, uses
@@ -49,8 +49,8 @@ before saving any review marks.
 | `total-review-list-skipped-project-files` | View project-filter exclusions and reasons |
 | `total-review-mode` | Toggle pending-line highlighting in the current buffer |
 | `global-total-review-mode` | Highlight files with saved review state in the active profile |
-| `total-review-mark` | Mark current/selected unchanged lines as reviewed |
-| `total-review-unmark` | Undo a review mark on current/selected unchanged lines |
+| `total-review-mark-reviewed` | Mark current/selected unchanged lines as reviewed |
+| `total-review-mark-unreviewed` | Mark current/selected unchanged lines as unreviewed |
 | `total-review-next` | Jump to next visible pending line in this file |
 | `total-review-previous` | Jump to previous visible pending line in this file (wraps) |
 | `total-review-random` | Jump to a random visible pending line in this file |
@@ -59,11 +59,13 @@ before saving any review marks.
 | `total-review-report` | Report progress in the project or global scope |
 | `total-review-refresh` | Re-map lines against the baseline and refresh highlighting |
 | `total-review-switch-profile` | Select a profile and refresh open buffers |
+| `total-review-forget-profile` | Delete an entire selected profile database, with confirmation |
 
 ### Tracking, review history, and highlighting
 
 Tracking only determines inclusion in project-wide reports and random review
-navigation. Mark, unmark, progress, refresh, next, previous, and random work on an
+navigation. `mark-reviewed`, `mark-unreviewed`, `progress`, `refresh`, `next`,
+`previous`, and `random` work on an
 eligible file regardless of tracking status. Marking an untracked file saves
 review bits without tracking it; checking a previously unseen file's progress
 or enabling its minor mode alone does not create a database record.
@@ -100,6 +102,8 @@ files and unsaved edits are untouched, as are other projects, other profiles,
 and the global database. It refuses to operate outside a project.
 
 
+`total-review-mark-reviewed` and `total-review-mark-unreviewed` replace the
+previous marking command names; update any personal key bindings accordingly.
 Marking and unmarking a region **update all unchanged, reviewable lines**,
 while silently skipping new or modified Git lines. A selection containing only
 changed lines does nothing; it does not raise an error or write review state.
@@ -174,7 +178,7 @@ current buffer. Navigation targets only pending committed lines that remain unch
 working buffer. This means the number of navigable pending lines can be smaller
 than the pending total shown in progress and reports.
 
-The same progress wording is used in `mark`, `unmark`, `progress`, `refresh`
+The same progress wording is used in `mark-reviewed`, `mark-unreviewed`, `progress`, `refresh`
 (when interactive), and the report summary:
 
 ```text
@@ -238,7 +242,18 @@ loading Total Review:
 
 `total-review-profile` is a plain string, defaulting to `"default"`.
 Use `total-review-switch-profile` to change it interactively. The location of
-all databases remains centralized:
+all databases remains centralized.
+
+`total-review-forget-profile` offers completion over existing profiles, including
+`"default"` if its database exists. After confirmation, it deletes the entire
+selected profile directory: all project and global databases, tracking flags,
+snapshots, and committed review history. Other profiles are left alone. If the
+active profile is deleted, it remains selected with no saved data; open-buffer
+review highlighting is disabled and pending refresh timers are cancelled.
+New review activity can recreate the profile. Source files and unsaved edits
+are not changed.
+
+The directory layout is:
 
 ```text
 ~/.config/emacs/total-review/
