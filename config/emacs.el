@@ -73,5 +73,8 @@
 ;; Show column number of point
 (column-number-mode 1)
 
+;; Some commands put double spaces between sentences; disable that.
+(setq sentence-end-double-space nil)
+
 ;; Start at Notes/inbox.org
 (setq initial-buffer-choice "~/Notes/inbox.org")
