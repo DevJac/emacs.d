@@ -12,12 +12,13 @@
 ;; Enable `total-review-mode' to highlight unreviewed lines. Use
 ;; `total-review-mark-reviewed' to mark the lines as reviewed.
 ;;
-;; Reviewing a file does not include it in reports. Use `total-review-track'
-;; to include it, then `total-review-report' to see your progress.
+;; Use `total-review-track' to include files in reports, then
+;; `total-review-report' to see your progress. Reviewing a file does
+;; not include it in reports automatically.
 ;;
-;; For files committed to Git, only unchanged, committed lines can be
-;; marked as reviewed. For other files, total-review maintains its own
-;; snapshots to keep track of which lines have been reviewed.
+;; For files committed to Git, only committed lines can be marked as
+;; reviewed. For other files, total-review maintains its own database
+;; to keep track of which lines have been reviewed.
 ;;
 ;; total-review never modifies the files being reviewed.
 ;; All persistent review data is stored in `total-review-directory'.
@@ -31,12 +32,12 @@
 ;; Overview of select functions (minus their total-review- prefix):
 ;;
 ;; mode - Highlight lines that have not been marked as reviewed
+;; mark-reviewed - Mark a line as reviewed
+;; mark-unreviewed - Mark a line as needing review
 ;; track - Include the tracked file in reports
 ;; track-project - Track all files in the project
 ;; untrack - Stop including the file in reports
 ;; report - See a report of tracked files and their reviewed lines
-;; mark-reviewed - Mark a line as reviewed
-;; mark-unreviewed - Mark a line as needing review
 ;; random - Go to a random unreviewed line in the buffer
 ;; random-project - Go to a random unreviewed line in the project
 ;; *-dired - dired functions apply to files marked in dired
@@ -89,20 +90,11 @@ without changing syntax highlighting or the text background."
                 (color-darken-name background 20)))))
       (if line-color
           `(:underline ,line-color)
-        ;; Colorless terminals (or an unspecified background).
+        ;; colorless terminals (or an unspecified background)
         '(:underline t)))))
 
 (defvar total-review-mode nil)
 (defvar global-total-review-mode nil)
-
-(defvar-local total-review--status nil
-  "Flags for working-buffer lines: 1 reviewed, 0 pending, - changed.")
-
-(defvar-local total-review--base-flags nil
-  "Review bits for the committed baseline, or snapshot for non-Git files.")
-
-(defvar-local total-review--mapping nil
-  "Vector mapping working-line indices to committed-line indices, or nil.")
 
 (defvar-local total-review--git-backed-p nil
   "Non-nil when the last synchronization identified a Git baseline.")
@@ -115,9 +107,6 @@ without changing syntax highlighting or the text background."
 
 (defvar total-review--automatic-mode nil
   "Non-nil while enabling highlighting automatically.")
-
-(defvar-local total-review--new-state nil
-  "Transient Git baseline for a file with no saved review record.")
 
 (defvar total-review--switching-profile nil
   "Non-nil while updating buffer modes after a profile switch.")
@@ -494,10 +483,7 @@ Changed lines have nil mappings.  OLD-COUNT and NEW-COUNT are line counts."
             (dotimes (i work-count)
               (let ((old (aref mapping i)))
                 (when old (aset working i (aref flags old)))))
-            (setq total-review--status working
-                  total-review--base-flags flags
-                  total-review--mapping mapping)
-            working)
+            (list :working working :baseline flags :mapping mapping))
         (kill-buffer committed)))))
 
 (defun total-review--hunks (snapshot)
@@ -567,53 +553,51 @@ Only unchanged lines keep their review status."
     new-flags))
 
 (defun total-review--sync (&optional git-only)
-  "Reconcile the current buffer with its review baseline; return working flags.
-Git baselines are immutable committed versions; snapshot baselines are
-updated to match the buffer as before.  Changed Git lines are marked ?-.
+  "Reconcile the current buffer with its review baseline and return a plist.
+:working and :baseline are strings of review flags (?1 reviewed, ?0 pending).
+Changed working lines in Git files have flag ?- and cannot be reviewed.
+:mapping is a vector from working to committed line indices (nil entries
+for changed lines), or nil for snapshots where indices already match.
+:new-state, when present, is an unsaved initial Git review record.
 If GIT-ONLY is non-nil and no committed baseline is available, return nil
 without synchronizing a snapshot."
   (let* ((path (total-review--path))
          (directory (total-review--database path))
-         (state (total-review--load path directory)))
-    (setq total-review--new-state nil)
-    (let ((info (total-review--git-info path)))
-      (setq total-review--git-backed-p
-            (or (and info t) (eq (plist-get state :backend) 'git)))
-      (when (or info (not git-only))
-        (when (and (not state) info)
-          (setq state (total-review--initial-git-state path info nil)
-                total-review--new-state state))
-        (when (and (eq (plist-get state :backend) 'snapshot) info)
-          (total-review--snapshot-to-git path state info directory)
-          (setq state (total-review--load path directory)))
-        (cond
-         ((eq (plist-get state :backend) 'git)
-          (total-review--git-sync path state directory info))
-         ((not state)
-          (setq total-review--base-flags (make-string (total-review--line-count) ?0)
-                total-review--status total-review--base-flags
-                total-review--mapping nil)
-          total-review--status)
-         (t
-          (let* ((snapshot (total-review--snapshot-path state directory))
-                 (old-flags (plist-get state :flags))
-                 (new-count (total-review--line-count))
-                 (old-count (with-temp-buffer
-                              (insert-file-contents snapshot)
-                              (total-review--line-count))))
-            (unless (= (length old-flags) old-count)
-              (error "Review snapshot and flags disagree; refusing to overwrite"))
-            (let* ((hunks (total-review--hunks snapshot))
-                   (flags (if hunks
-                              (total-review--transfer old-flags new-count hunks)
-                            old-flags)))
-              (unless (= (length flags) new-count)
-                (error "Review status length does not match current buffer"))
-              (when hunks (total-review--save path flags state t directory))
-              (setq total-review--status flags
-                    total-review--base-flags flags
-                    total-review--mapping nil)
-              flags))))))))
+         (state (total-review--load path directory))
+         (info (total-review--git-info path)))
+    (setq total-review--git-backed-p
+          (or (and info t) (eq (plist-get state :backend) 'git)))
+    (when (or info (not git-only))
+      (when (and (eq (plist-get state :backend) 'snapshot) info)
+        (total-review--snapshot-to-git path state info directory)
+        (setq state (total-review--load path directory)))
+      (cond
+       ((and (not state) info)
+        (let ((new-state (total-review--initial-git-state path info nil)))
+          (plist-put (total-review--git-sync path new-state directory info)
+                     :new-state new-state)))
+       ((eq (plist-get state :backend) 'git)
+        (total-review--git-sync path state directory info))
+       ((not state)
+        (let ((flags (make-string (total-review--line-count) ?0)))
+          (list :working flags :baseline flags)))
+       (t
+        (let* ((snapshot (total-review--snapshot-path state directory))
+               (old-flags (plist-get state :flags))
+               (new-count (total-review--line-count))
+               (old-count (with-temp-buffer
+                            (insert-file-contents snapshot)
+                            (total-review--line-count))))
+          (unless (= (length old-flags) old-count)
+            (error "Review snapshot and flags disagree; refusing to overwrite"))
+          (let* ((hunks (total-review--hunks snapshot))
+                 (flags (if hunks
+                            (total-review--transfer old-flags new-count hunks)
+                          old-flags)))
+            (unless (= (length flags) new-count)
+              (error "Review status length does not match current buffer"))
+            (when hunks (total-review--save path flags state t directory))
+            (list :working flags :baseline flags))))))))
 
 (defun total-review--format-progress-counts (reviewed total)
   "Format REVIEWED / TOTAL baseline progress consistently."
@@ -692,7 +676,7 @@ Do not change overlay positions or synchronize review data."
         (condition-case err
             (let* ((inhibit-message t)
                    (message-log-max nil)
-                   (flags (total-review--sync t)))
+                   (flags (plist-get (total-review--sync t) :working)))
               (if flags
                   (total-review--draw flags)
                 (total-review--clear-highlights)))
@@ -700,11 +684,7 @@ Do not change overlay positions or synchronize review data."
                           (error-message-string err))))))))
 
 (defun total-review--after-edit (&rest _)
-  "Invalidate cached review data, retaining overlays until refreshed.
-Only Git-backed files are refreshed automatically during editing."
-  (setq total-review--status nil
-        total-review--base-flags nil
-        total-review--mapping nil)
+  "Schedule a Git-backed refresh, retaining overlays until it runs."
   (when (and total-review-mode total-review--git-backed-p
              (not total-review--refresh-timer))
     (setq total-review--refresh-timer
@@ -745,9 +725,6 @@ files are also refreshed automatically after 0.3 seconds of idle time."
     (setq total-review--git-backed-p nil)
     (unless total-review--switching-profile
       (setq total-review--wanted nil))
-    (setq total-review--status nil
-          total-review--base-flags nil
-          total-review--mapping nil)
     (total-review--clear-highlights)))
 
 (defun total-review--turn-on ()
@@ -839,10 +816,7 @@ The caller is responsible for removing any superseded snapshot."
       (with-current-buffer buffer
         (when total-review-mode
           (total-review-mode -1))
-        (setq total-review--wanted nil
-              total-review--status nil
-              total-review--base-flags nil
-              total-review--mapping nil)
+        (setq total-review--wanted nil)
         (total-review--clear-highlights)))))
 
 ;;;###autoload
@@ -925,14 +899,10 @@ The caller is responsible for removing any superseded snapshot."
       (total-review--reset-stored-state path state directory)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (setq total-review--status nil
-              total-review--base-flags nil
-              total-review--mapping nil
-              total-review--new-state nil)
         (total-review--cancel-refresh-timer)
         (total-review--clear-highlights)
         (when (and available total-review-mode)
-          (total-review--draw (total-review--sync)))))))
+          (total-review--draw (plist-get (total-review--sync) :working)))))))
 
 (defun total-review--confirm-forget (entries)
   "Confirm and forget ENTRIES, each a (PATH STATE DIRECTORY) list.
@@ -1058,10 +1028,6 @@ DIRECTORY, even when project detection for their path no longer works."
       (when total-review-mode (total-review-mode -1))
       (total-review--cancel-refresh-timer)
       (setq total-review--wanted nil
-            total-review--status nil
-            total-review--base-flags nil
-            total-review--mapping nil
-            total-review--new-state nil
             total-review--git-backed-p nil)
       (total-review--clear-highlights))))
 
@@ -1255,11 +1221,11 @@ Show the skipped file names and reasons in a separate buffer."
   "Map the current file against its baseline and repaint highlights."
   (interactive)
   (total-review--cancel-refresh-timer)
-  (let ((flags (total-review--sync)))
-    (total-review--draw flags)
+  (let ((result (total-review--sync)))
+    (total-review--draw (plist-get result :working))
     (when (called-interactively-p 'interactive)
       (message "Total Review: %s"
-               (total-review--format-progress total-review--base-flags)))))
+               (total-review--format-progress (plist-get result :baseline))))))
 
 (defun total-review--line-range (count)
   "Return zero-based (FIRST . LAST) selected line indices within COUNT."
@@ -1279,12 +1245,13 @@ Show the skipped file names and reasons in a separate buffer."
   "Set current or selected reviewable lines to VALUE (?1 or ?0).
 Skip changed Git lines, which have no corresponding committed review bits.
 If the selection has no reviewable lines, do nothing silently."
-  (let* ((working (copy-sequence (total-review--sync)))
+  (let* ((result (total-review--sync))
+         (working (copy-sequence (plist-get result :working)))
          (path (total-review--path))
          (directory (total-review--database path))
          (state (total-review--load path directory))
-         (baseline (copy-sequence total-review--base-flags))
-         (mapping total-review--mapping)
+         (baseline (copy-sequence (plist-get result :baseline)))
+         (mapping (plist-get result :mapping))
          (range (unless (zerop (length working))
                   (total-review--line-range (length working))))
          (reviewable 0))
@@ -1297,7 +1264,7 @@ If the selection has no reviewable lines, do nothing silently."
                     (aset working i value)
                     (cl-incf reviewable))))
     (when (and (> reviewable 0) (or state (= value ?1)))
-      (let ((target (or state total-review--new-state)))
+      (let ((target (or state (plist-get result :new-state))))
         (cond
          ((eq (plist-get target :backend) 'git)
           (let* ((blob (plist-get target :active))
@@ -1310,8 +1277,6 @@ If the selection has no reviewable lines, do nothing silently."
          (t
           (total-review--save path baseline nil t directory))))
       (unless state (total-review--activate-file path)))
-    (setq total-review--status working
-          total-review--base-flags baseline)
     (total-review--draw working)
     (when (> reviewable 0)
       (message "Total Review: %s" (total-review--format-progress baseline)))))
@@ -1343,7 +1308,8 @@ Deactivate the region after successful completion."
 
 (defun total-review--navigate (direction)
   "Jump to a pending line in DIRECTION (1 forward, -1 backward)."
-  (let* ((flags (total-review--sync))
+  (let* ((result (total-review--sync))
+         (flags (plist-get result :working))
          (n (length flags))
          (line (save-restriction (widen) (1- (line-number-at-pos))))
          (found nil))
@@ -1358,7 +1324,7 @@ Deactivate the region after successful completion."
           (when (= (aref flags i) ?0) (setq found i)))))
     (unless found
       (user-error "No unchanged pending lines in the buffer (%d pending in baseline)"
-                  (cl-count ?0 total-review--base-flags)))
+                  (cl-count ?0 (plist-get result :baseline))))
     (total-review--draw flags)
     (total-review--jump found)))
 
@@ -1378,12 +1344,13 @@ Deactivate the region after successful completion."
 (defun total-review-random ()
   "Jump to a random unreviewed line in the current file."
   (interactive)
-  (let* ((flags (total-review--sync))
+  (let* ((result (total-review--sync))
+         (flags (plist-get result :working))
          (pending (cl-loop for i below (length flags)
                            when (= (aref flags i) ?0) collect i)))
     (unless pending
       (user-error "No unchanged pending lines in the buffer (%d pending in baseline)"
-                  (cl-count ?0 total-review--base-flags)))
+                  (cl-count ?0 (plist-get result :baseline))))
     (total-review--draw flags)
     (total-review--jump (nth (random (length pending)) pending))))
 
@@ -1391,9 +1358,9 @@ Deactivate the region after successful completion."
 (defun total-review-progress ()
   "Display baseline review progress for the current file."
   (interactive)
-  (total-review--sync)
-  (message "Total Review: %s"
-           (total-review--format-progress total-review--base-flags)))
+  (let ((result (total-review--sync)))
+    (message "Total Review: %s"
+             (total-review--format-progress (plist-get result :baseline)))))
 
 (defun total-review--enumerate (directory)
   "List tracked files in DIRECTORY; forget deleted tracked snapshot files.
@@ -1434,17 +1401,15 @@ The returned baseline flags are independent of uncommitted edits."
   (let ((buffer (find-buffer-visiting path)))
     (if buffer
         (with-current-buffer buffer
-          (let ((working (total-review--sync)))
-            (when total-review-mode (total-review--draw working))
-            (list :working working :baseline total-review--base-flags
-                  :mapping total-review--mapping)))
+          (let ((result (total-review--sync)))
+            (when total-review-mode
+              (total-review--draw (plist-get result :working)))
+            result))
       (with-temp-buffer
         (insert-file-contents path)
         ;; Only dynamically bind the visiting name during synchronization.
-        (let* ((buffer-file-name path)
-               (working (total-review--sync)))
-          (list :working working :baseline total-review--base-flags
-                :mapping total-review--mapping))))))
+        (let ((buffer-file-name path))
+          (total-review--sync))))))
 
 (defun total-review--collect (directory)
   "Collect progress using committed or snapshot baselines in DIRECTORY.
