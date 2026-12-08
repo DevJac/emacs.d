@@ -31,6 +31,7 @@
   :ensure t
   :init
   (setq evil-collection-key-blacklist '("SPC"))
+  (setq evil-collection-magit-visit-worktree-file-on-return nil)
   :config
   (evil-collection-init '(debug dired edebug ibuffer magit)))
 ;; This unusual evil-org config comes from the README.
