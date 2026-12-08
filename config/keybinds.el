@@ -63,8 +63,8 @@
   (kbd "<leader> o i j") #'org-insert-heading-down
   (kbd "<leader> o i k") #'org-insert-heading-up
   (kbd "<leader> o i l") #'org-insert-heading-demote
-  (kbd "<leader> o c c") #'org-capture
-  (kbd "<leader> o c g") #'org-capture-goto-last-stored)
+  (kbd "<leader> o c") #'org-capture
+  (kbd "<leader> o g") #'org-capture-goto-last-stored)
 
 ;; Make q quit in *Messages* buffer.
 ;; See: special-mode
