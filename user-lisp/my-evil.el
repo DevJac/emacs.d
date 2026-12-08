@@ -54,6 +54,7 @@
 (defun my/evil-highlight-word (&optional symbol)
   "Highlight the word at point without moving.
 If SYMBOL is non-nil, highlight the entire symbol."
+  ;; This function largely mirrors `evil-ex-start-word-search'
   (interactive)
   (let* ((text (or (evil-find-thing t (if symbol 'symbol 'word))
                    (user-error "No word at point")))
