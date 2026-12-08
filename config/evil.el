@@ -41,6 +41,9 @@
   :after org
   :hook (org-mode . (lambda () (evil-org-mode)))
   :config
+  ;; This is the default key-themes, minus navigation. The navigation
+  ;; theme was rebinding gj and gk which bothered me.
+  (evil-org-set-key-theme '(insert textobjects additional calendar))
   (require 'evil-org-agenda)
   (evil-org-agenda-set-keys))
 (use-package evil-surround
