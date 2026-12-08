@@ -24,7 +24,12 @@
     (save-buffer))
   (kill-buffer-and-window-quiet))
 
-;; These help when navigating display overlays.
+;;; Overlay fixes
+;; These help when navigating display overlays. The usual
+;; next/previous-line behavior would get stuck in some overlays, but
+;; the visual variants would not. These advice functions automatically
+;; do the right thing.
+
 (defun my/evil-in-display-overlay-p ()
   "Return non-nil if point is inside a text-replacing overlay."
   (cl-some
