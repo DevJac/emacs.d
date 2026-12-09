@@ -80,10 +80,16 @@ hyphens."
   :group 'total-review)
 
 (defcustom total-review-recover-similarity-threshold 80
-  "Minimum percentage of unchanged lines for recovery from a Git version.
-Similarity is the number of unchanged lines divided by the larger of
-the two committed versions' line counts. A value of 80 means at least
-80% similarity. Even at zero, only unchanged lines can be recovered."
+  "The required similarity percentage for recovering reviewed lines.
+
+Operations like Git amends can cause review progress to be lost,
+because an amend replaces one commit with another. We can recover
+that review progress by looking at previously reviewed versions of
+the file, including versions from discarded commits.
+
+Similarity is calculated by dividing the number of unchanged lines
+by the line count of the larger version. Only unchanged lines can
+inherit review progress."
   :type '(number :tag "Similarity percentage (0-100)")
   :group 'total-review)
 
