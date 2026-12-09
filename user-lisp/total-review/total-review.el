@@ -137,10 +137,6 @@ without changing syntax highlighting or the text background."
       (error "Invalid Total Review profile name: %S" name))
     (expand-file-name (concat name "/") total-review-directory)))
 
-(defun total-review--profile-label ()
-  "Return a readable name for the active profile."
-  total-review-profile)
-
 (defun total-review--scope (&optional location)
   "Return review scope for LOCATION, or the current file or directory.
 Return a plist with :directory, :kind and :root.  LOCATION is a file
@@ -830,7 +826,7 @@ The caller is responsible for removing any superseded snapshot."
          (state (total-review--load path directory)))
     (unless (total-review--tracked-p state)
       (user-error "File is not tracked in profile %s"
-                  (total-review--profile-label)))
+                  total-review-profile))
     (total-review--write-state path (plist-put state :tracked nil) directory)
     (message "Total Review: stopped tracking %s" path)
     t))
@@ -911,14 +907,14 @@ The caller is responsible for removing any superseded snapshot."
 Return non-nil on completion, nil on cancellation or an empty list."
   (if (null entries)
       (progn (message "Total Review: no matching saved files in profile %s"
-                      (total-review--profile-label))
+                      total-review-profile)
              nil)
     (when (yes-or-no-p
            (format "Forget all Total Review progress for %s in profile %s? "
                    (if (= (length entries) 1)
                        (abbreviate-file-name (caar entries))
                      (format "%d files" (length entries)))
-                   (total-review--profile-label)))
+                   total-review-profile))
       (dolist (entry entries)
         (apply #'total-review--forget-path entry))
       (message "Total Review: forgot review history for %d file(s)" (length entries))
@@ -1051,7 +1047,7 @@ Never operate on the global database or modify source files."
         (message "Total Review: no saved database for this project")
       (when (yes-or-no-p
              (format "Delete ALL Total Review data and tracking for %s in profile %s? "
-                     (abbreviate-file-name root) (total-review--profile-label)))
+                     (abbreviate-file-name root) total-review-profile))
         (let ((buffers (total-review--project-reset-buffers directory)))
           (delete-directory directory t)
           (dolist (buffer buffers)
@@ -1096,7 +1092,7 @@ Preserve review history and never modify the source files or other profiles."
                 (push (list path state directory) tracked)))))))
     (if (null tracked)
         (message "Total Review: no marked files are tracked in profile %s"
-                 (total-review--profile-label))
+                 total-review-profile)
       (dolist (entry tracked)
         (pcase-let ((`(,path ,state ,directory) entry))
           (total-review--write-state path (plist-put state :tracked nil) directory)))
@@ -1524,7 +1520,7 @@ snapshot for other files, even when visiting buffers have unsaved edits."
         (erase-buffer)
         (setq default-directory (or root source-dir))
         (insert (format "Total Review — %s profile\n"
-                        (total-review--profile-label)))
+                        total-review-profile))
         (insert (format "Scope: %s\nDatabase: %s\n\n"
                         (or root "Global (files outside projects)") dir))
         (insert (format "Tracked files: %d\n" (length entries)))
@@ -1599,12 +1595,12 @@ databases per project and for non-project files."
   (interactive
    (list (completing-read "Total Review profile (default or name): "
                           (total-review--known-profiles) nil nil nil nil
-                          (total-review--profile-label))))
+                          total-review-profile)))
   (let ((total-review-profile name))
     (total-review--profile-root))
   (setq total-review-profile name)
   (total-review--refresh-open-buffers)
-  (message "Total Review profile: %s" (total-review--profile-label)))
+  (message "Total Review profile: %s" total-review-profile))
 
 (defun total-review--existing-profiles ()
   "Return names of profiles that have a database directory on disk."

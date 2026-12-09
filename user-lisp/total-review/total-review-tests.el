@@ -420,7 +420,6 @@
     (setq total-review-profile "first-pass")
     (should (equal (total-review--profile-root)
                    (expand-file-name "first-pass/" total-review-directory)))
-    (should (equal (total-review--profile-label) "first-pass"))
     (dolist (bad '("" "../escape" "nested/name" default (named "old-style")))
       (let ((total-review-profile bad))
         (should-error (total-review--profile-root))))))
