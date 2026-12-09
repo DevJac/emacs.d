@@ -2223,5 +2223,122 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
         (should-not (plist-get stats :entries))
         (should (= (length (plist-get stats :errors)) 1))))))
 
+(ert-deftest total-review-recover-amended-commits ()
+  "Recover the union of similar historical versions after repeated amends."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write
+                  (expand-file-name "sample.txt" root) "a\nb\nc\nd\ne\n"))
+           buffer first-blob second-blob)
+      (total-review-tests--git-commit root "initial")
+      (setq buffer (find-file-noselect path))
+      (unwind-protect
+          (with-current-buffer buffer
+            ;; The common ancestor has only line four reviewed.
+            (goto-char (point-min))
+            (forward-line 3)
+            (total-review-mark-reviewed)
+            (goto-char (point-min))
+            (forward-line 4)
+            (delete-region (line-beginning-position) (line-end-position))
+            (insert "first")
+            (save-buffer)
+            (total-review-tests--git-commit root "change last line")
+            (setq first-blob (plist-get (total-review--git-info path) :blob))
+            (goto-char (point-min))
+            (total-review-mark-reviewed)
+            (forward-line 2)
+            (total-review-mark-reviewed)
+            (forward-line 2)
+            (total-review-mark-reviewed)
+            (should (equal (total-review-tests--baseline-flags) "10111"))
+            ;; Amend twice, changing only the last line each time.
+            (dolist (text '("second" "third"))
+              (goto-char (point-min))
+              (forward-line 4)
+              (delete-region (line-beginning-position) (line-end-position))
+              (insert text)
+              (save-buffer)
+              (total-review-tests--git root "add" "--all")
+              (total-review-tests--git root "-c" "user.name=Total Review Tests"
+                                       "-c" "user.email=total-review@example.invalid"
+                                       "-c" "commit.gpgsign=false"
+                                       "commit" "-q" "--amend" "--no-edit")
+              (when (equal text "second")
+                (setq second-blob (plist-get (total-review--git-info path) :blob))
+                (goto-char (point-min))
+                (forward-line 1)
+                (total-review-mark-reviewed)
+                (should (equal (total-review-tests--baseline-flags) "01010"))))
+            ;; Current HEAD has not been synchronized. Cancellation must
+            ;; preserve even the active blob and list of saved versions.
+            (let ((before (total-review--load path))
+                  (total-review-recover-similarity-threshold 81))
+              (cl-letf (((symbol-function 'yes-or-no-p)
+                         (lambda (&rest _) (ert-fail "No qualifying versions"))))
+                (total-review-recover))
+              (should (equal before (total-review--load path)))
+              (let ((total-review-recover-similarity-threshold 80))
+                (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
+                  (should-not (total-review-recover)))
+                (should (equal before (total-review--load path)))
+                ;; An unsaved edit must not be part of the recovery diff.
+                (goto-char (point-min))
+                (insert "unsaved\n")
+                (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+                  (should (total-review-recover)))))
+            (should (equal (total-review-tests--baseline-flags) "11110"))
+            (should (equal (total-review-tests--working-flags) "-11110"))
+            (let ((state (total-review--load path)))
+              (should-not (plist-get state :tracked))
+              (should (equal (plist-get (total-review--git-version state first-blob) :flags)
+                             "10111"))
+              (should (equal (plist-get (total-review--git-version state second-blob) :flags)
+                             "01010"))
+              ;; Repeating recovery adds nothing and does not ask again.
+              (cl-letf (((symbol-function 'yes-or-no-p)
+                         (lambda (&rest _) (ert-fail "Nothing left to recover"))))
+                (total-review-recover))
+              (should (equal state (total-review--load path)))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer))))))
+
+(ert-deftest total-review-recover-skips-unavailable-blobs ()
+  "Unavailable historical blobs do not prevent recovery from surviving ones."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write
+                  (expand-file-name "sample.txt" root) "a\nb\nc\nd\ne\n"))
+           (total-review-recover-similarity-threshold 80))
+      (total-review-tests--git-commit root "initial")
+      (let ((old-blob (plist-get (total-review--git-info path) :blob)))
+        (total-review-tests--write path "a\nb\nc\nd\nf\n")
+        (total-review-tests--git-commit root "new version")
+        (let* ((blob (plist-get (total-review--git-info path) :blob))
+               (baseline "01000")
+               (versions (list (list :blob "unavailable" :flags "11111")
+                               (list :blob old-blob :flags "10101")))
+               (before (copy-tree versions)))
+          (should (equal (total-review--recover-flags root blob versions baseline)
+                         '("11100" 1)))
+          (should (equal baseline "01000"))
+          (should (equal versions before)))))))
+
+(ert-deftest total-review-recover-requires-git-history ()
+  (total-review-tests--sandbox
+    (let* ((path (total-review-tests--write
+                  (expand-file-name "snapshot.txt" total-review-tests--sources) "one\n"))
+           (buffer (find-file-noselect path)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (should-error (total-review-recover) :type 'user-error)
+            (should-not (file-exists-p (total-review--db-file)))
+            (total-review-mark-reviewed)
+            (let ((before (total-review--load path)))
+              (should-error (total-review-recover) :type 'user-error)
+              (should (equal before (total-review--load path)))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
 (provide 'total-review-tests)
 ;;; total-review-tests.el ends here

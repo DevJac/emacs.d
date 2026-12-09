@@ -1,4 +1,4 @@
-# Total Review 0.5.1
+# Total Review 0.5.2
 
 Total Review is an Emacs package for tracking which lines of a
 text file you have personally reviewed. It leaves source files untouched, uses
@@ -44,6 +44,7 @@ before saving any review marks.
 | `global-total-review-mode` | Highlight files with saved review state in the active profile |
 | `total-review-mark-reviewed` | Mark current/selected unchanged lines as reviewed |
 | `total-review-mark-unreviewed` | Mark current/selected unchanged lines as unreviewed |
+| `total-review-recover` | Recover reviewed lines from similar historical Git versions, with confirmation |
 | `total-review-next` | Jump to next visible pending line in this file |
 | `total-review-previous` | Jump to previous visible pending line in this file (wraps) |
 | `total-review-random` | Jump to a random visible pending line in this file |
@@ -156,6 +157,30 @@ explicitly reset its review history even while missing, or use
 `total-review-forget-missing-files` for bulk cleanup. Its tracking status
 is preserved; a missing tracked Git path retains only its last baseline with
 zero review bits. There is no dedicated missing-path untrack command yet.
+
+### Recovering review progress
+
+After a Git amend, rebase, or branch switch, the normal inheritance algorithm
+may not transfer all the marks from the version you were previously reviewing.
+Use `M-x total-review-recover` in the affected file to recover additional
+reviewed lines from historical versions saved for that file in the active
+profile. Recovery compares committed contents, not the working buffer or Git
+commit ancestry. It combines marks from all qualifying versions and never
+removes existing marks. Historical review records and tracking status are
+unchanged. Historical blobs that Git can no longer read are skipped.
+
+A historical version qualifies when the number of unchanged lines divided by
+the larger of the two committed line counts is at least 80%. Only unchanged
+lines can contribute reviewed marks. Advanced users can change the percentage:
+
+```elisp
+(setq total-review-recover-similarity-threshold 90)
+```
+
+The accepted range is 0 to 100. Recovery asks for confirmation only when it
+can add review marks; declining does not save the proposed recovery. It may
+restore marks you intentionally removed in the past, which is why recovery
+is explicit rather than part of automatic Git inheritance.
 
 ### What progress percentages mean
 

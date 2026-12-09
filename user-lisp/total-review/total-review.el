@@ -1,6 +1,6 @@
 ;;; total-review.el --- Total Reviews Instead of Total Rewrites -*- lexical-binding: t; -*-
 
-;; Version: 0.5.1
+;; Version: 0.5.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
@@ -34,6 +34,7 @@
 ;; mode - Highlight lines that have not been marked as reviewed
 ;; mark-reviewed - Mark a line as reviewed
 ;; mark-unreviewed - Mark a line as needing review
+;; recover - Recover reviewed lines from similar historical Git versions
 ;; track - Include the tracked file in reports
 ;; track-project - Track all files in the project
 ;; untrack - Stop including the file in reports
@@ -76,6 +77,14 @@ Profile names must begin with an alpha numeric character, followed by
 zero or more alpha numeric characters, underscores, periods, and
 hyphens."
   :type 'string
+  :group 'total-review)
+
+(defcustom total-review-recover-similarity-threshold 80
+  "Minimum percentage of unchanged lines for recovery from a Git version.
+Similarity is the number of unchanged lines divided by the larger of
+the two committed versions' line counts. A value of 80 means at least
+80% similarity. Even at zero, only unchanged lines can be recovered."
+  :type '(number :tag "Similarity percentage (0-100)")
   :group 'total-review)
 
 (defun total-review--pending-face ()
@@ -1251,6 +1260,107 @@ Deactivate the region after successful completion."
   (interactive)
   (total-review--set-lines ?0)
   (deactivate-mark))
+
+(defun total-review--recover-flags (root blob versions baseline)
+  "Combine BASELINE with reviewed lines from similar VERSIONS of BLOB.
+Read the historical blobs from Git repository ROOT. Return a list of the
+combined flags and the number of similar historical versions. Missing
+historical blobs are skipped. BASELINE and VERSIONS are not modified."
+  (let ((committed (total-review--git-blob-buffer root blob))
+        (recovered (copy-sequence baseline))
+        (similar-versions 0))
+    (unwind-protect
+        (with-current-buffer committed
+          (let ((new-count (total-review--line-count)))
+            (unless (= (length baseline) new-count)
+              (error "Stored Git review bits disagree with their baseline"))
+            (dolist (version versions)
+              (unless (equal blob (plist-get version :blob))
+                (let ((old-buffer
+                       (condition-case nil
+                           (total-review--git-blob-buffer root (plist-get version :blob))
+                         (error nil)))
+                      (old-flags (plist-get version :flags)))
+                  (when old-buffer
+                    (unwind-protect
+                        (let ((old-count (with-current-buffer old-buffer
+                                           (total-review--line-count))))
+                          (unless (= (length old-flags) old-count)
+                            (error "Stored Git review bits disagree with their baseline"))
+                          (let* ((mapping (total-review--line-map
+                                           old-count new-count
+                                           (total-review--hunks old-buffer)))
+                                 (unchanged (cl-count-if #'identity mapping)))
+                            ;; Compare percentages without rounding or dividing by zero.
+                            (when (>= (* 100 unchanged)
+                                      (* total-review-recover-similarity-threshold
+                                         (max old-count new-count)))
+                              (cl-incf similar-versions)
+                              (dotimes (i new-count)
+                                (let ((old-index (aref mapping i)))
+                                  (when (and old-index (= (aref old-flags old-index) ?1))
+                                    (aset recovered i ?1)))))))
+                      (kill-buffer old-buffer))))))))
+      (kill-buffer committed))
+    (list recovered similar-versions)))
+
+;;;###autoload
+(defun total-review-recover ()
+  "Recover reviewed lines from similar historical Git versions of this file.
+Combine reviewed flags from unchanged lines, without removing any existing
+review marks. Only the current committed version in the active profile is
+updated. This can restore marks that were intentionally removed in the past.
+Use `total-review-recover-similarity-threshold' to control which historical
+versions qualify. Confirm before writing any recovered progress."
+  (interactive)
+  (unless (and (numberp total-review-recover-similarity-threshold)
+               (<= 0 total-review-recover-similarity-threshold 100))
+    (user-error "Total Review recovery similarity must be between 0 and 100"))
+  (let* ((path (total-review--path))
+         (project-key (total-review--project-key path))
+         (db-file (total-review--db-file))
+         (state (total-review--load path project-key))
+         (info (total-review--git-info path))
+         (root (plist-get info :root))
+         (blob (plist-get info :blob)))
+    (unless (and info (eq (plist-get state :backend) 'git)
+                 (equal root (plist-get state :git-root))
+                 (equal (plist-get info :relative) (plist-get state :git-path)))
+      (user-error "Total Review recovery requires saved Git review history for this file in HEAD"))
+    (let* ((version (total-review--git-version state blob))
+           ;; If HEAD has not been seen yet, calculate its ordinary inherited
+           ;; flags without saving them. Cancelling recovery leaves the database alone.
+           (baseline (if version
+                         (plist-get version :flags)
+                       (let ((source (total-review--git-inheritance-source state info)))
+                         (total-review--git-transfer
+                          root (plist-get source :blob) (plist-get source :flags) blob))))
+           (result (total-review--recover-flags root blob (plist-get state :versions) baseline))
+           (recovered (car result))
+           (similar-versions (cadr result))
+           (added (- (cl-count ?1 recovered) (cl-count ?1 baseline))))
+      (if (zerop added)
+          (message "Total Review: no additional reviewed lines to recover")
+        (when (yes-or-no-p
+               (format "Recover %d reviewed line(s) from %d similar historical version(s)? "
+                       added similar-versions))
+          ;; A pending idle refresh or another command could have changed the
+          ;; database while confirmation was being entered.
+          (unless (and (equal db-file (total-review--db-file))
+                       (equal project-key (total-review--project-key path))
+                       (equal info (total-review--git-info path))
+                       (equal state (total-review--load path project-key)))
+            (user-error "Total Review state changed during recovery; please retry"))
+          (if version
+              (setf (plist-get version :flags) recovered)
+            (push (list :blob blob :commit (plist-get info :head) :flags recovered)
+                  (plist-get state :versions)))
+          (setf (plist-get state :active) blob)
+          (total-review--write-state path state project-key)
+          (total-review-refresh)
+          (message "Total Review: recovered %d line(s). %s"
+                   added (total-review--format-progress recovered))
+          t)))))
 
 (defun total-review--jump (index)
   "Jump to zero-based line INDEX in the current source buffer."
