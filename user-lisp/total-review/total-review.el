@@ -115,6 +115,58 @@ without changing syntax highlighting or the text background."
 (defvar total-review--switching-profile nil
   "Non-nil while updating buffer modes after a profile switch.")
 
+;;; Database location helpers:
+;;
+;; From source file to storage key:
+;; - `total-review--path' returns the canonical path of an existing local
+;;   regular file (the current buffer's file by default), not a database path.
+;; - `total-review--id' hashes a path string into a filesystem-safe key;
+;;   it does not canonicalize it. Both project roots and source files use it.
+;;
+;; From profile to database directory:
+;; - `total-review--profile-root' validates the active profile name and
+;;   returns its directory under `total-review-directory'. One profile
+;;   can contain several databases.
+;; - `total-review--scope' selects a database for a file or directory
+;;   (defaulting to the current file or `default-directory'). It returns
+;;   a plist with :directory, :kind (`project' or `global'), and :root
+;;   (the canonical project root, or nil). The database lives under the
+;;   profile at projects/<project-id>/ or, outside a project, global/.
+;; - `total-review--database' makes the same selection but returns only
+;;   :directory. Use `total-review--scope' if you also need the kind or root.
+;;
+;; From database directory to individual files:
+;; - `total-review--state-path' derives the metadata filename (<file-id>.state)
+;;   from a canonical source path. An explicit directory overrides lookup.
+;; - `total-review--snapshot-path' uses the :snapshot filename already
+;;   recorded in snapshot-backed state, validates it, and resolves it in
+;;   the supplied database directory. It does not derive it from the source.
+;;
+;; Example return values, assuming the "default" profile is stored under
+;; "/home/alex/.emacs.d/total-review/" and notes.txt is outside any project.
+;; <file-id> stands for the 64-character SHA-256 hash of the canonical path.
+;;
+;; (total-review--path "/home/alex/notes.txt")
+;;   => "/home/alex/notes.txt"  ; an existing, canonical path
+;; (total-review--id "/home/alex/notes.txt")
+;;   => "<file-id>"
+;; (total-review--profile-root)
+;;   => "/home/alex/.emacs.d/total-review/default/"
+;; (total-review--scope "/home/alex/notes.txt")
+;;   => (:directory "/home/alex/.emacs.d/total-review/default/global/"
+;;       :kind global :root nil)
+;; (total-review--database "/home/alex/notes.txt")
+;;   => "/home/alex/.emacs.d/total-review/default/global/"
+;; (total-review--state-path "/home/alex/notes.txt")
+;;   => "/home/alex/.emacs.d/total-review/default/global/<file-id>.state"
+;; (total-review--snapshot-path
+;;  '(:snapshot "<file-id>-abc123.snapshot")
+;;  "/home/alex/.emacs.d/total-review/default/global/")
+;;   => "/home/alex/.emacs.d/total-review/default/global/<file-id>-abc123.snapshot"
+;;
+;; These helpers do not create databases or read saved review state.
+;; Use `total-review--load' to read the per-file state, not just locate it.
+
 (defun total-review--path (&optional file)
   "Return canonical path for FILE or current file, requiring a local file."
   (let ((path (or file buffer-file-name)))
