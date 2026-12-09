@@ -267,12 +267,12 @@ or directory; its containing project determines the database."
       (error "Invalid or incomplete Total Review state: %s" file))
     state))
 
-(defun total-review--load (path &optional directory)
+(defun total-review--load (path &optional db-directory)
   "Load review state for canonical PATH, or nil if none exists."
-  (let* ((dir (or directory (total-review--database path)))
-         (file (total-review--state-path path dir)))
-    (when (file-exists-p file)
-      (total-review--read-state-file file dir))))
+  (let* ((db-dir (or db-directory (total-review--database path)))
+         (state-file (total-review--state-path path db-dir)))
+    (when (file-exists-p state-file)
+      (total-review--read-state-file state-file db-dir))))
 
 (defun total-review--tracked-p (state)
   "Return non-nil if STATE belongs to the active review scope.
