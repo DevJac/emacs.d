@@ -73,7 +73,7 @@ Each profile has one SQLite database, partitioned by project.
 Use the default profile name or any other valid string name.
 
 Profile names must begin with an alpha numeric character, followed by
-0 or more alpha numeric characters, underscores, periods, and
+zero or more alpha numeric characters, underscores, periods, and
 hyphens."
   :type 'string
   :group 'total-review)
@@ -102,19 +102,44 @@ without changing syntax highlighting or the text background."
 (defvar global-total-review-mode nil)
 
 (defvar-local total-review--git-backed-p nil
-  "Non-nil when the last synchronization identified a Git baseline.")
+  "Buffer-local flag used when deciding to refresh highlights after edits.
+
+The flag is non-nil if the last check found the file in Git's current
+commit or found review data based on a Git version of the file. That
+saved data can keep the flag set even if the file is absent from the
+current commit.")
 
 (defvar-local total-review--refresh-timer nil
-  "Pending one-shot idle refresh timer for this buffer, or nil.")
+  "Buffer-local idle timer for a pending highlight refresh, or nil.
+
+Files compared against Git commits have their review highlights
+refreshed automatically; this variable is used to debounce that
+refreshing.
+
+Files are compared against Git commits, or, for other files, we keep
+our own snapshots to compare against. These other files refresh their
+review highlights on save, but not continuously, and so their
+refreshes don't need to be debounced.")
 
 (defvar-local total-review--wanted nil
-  "Non-nil if highlighting was explicitly requested in this buffer.")
+  "Buffer-local record of the intent to keep highlighting enabled.
+
+This records intent, not whether `total-review-mode' is currently on.
+Enabling `global-total-review-mode' leaves it unchanged.")
 
 (defvar total-review--automatic-mode nil
-  "Non-nil while enabling highlighting automatically.")
+  "Non-nil while an internal caller enables highlighting automatically.
+
+Not buffer-local. Callers dynamically bind this flag so enabling
+`total-review-mode' leaves the intent in `total-review--wanted'
+unchanged.")
 
 (defvar total-review--switching-profile nil
-  "Non-nil while updating buffer modes after a profile switch.")
+  "Non-nil while updating open buffers after a profile switch.
+
+Not buffer-local. `total-review--refresh-open-buffers' dynamically
+binds this flag so temporarily disabling `total-review-mode' preserves
+the intent in `total-review--wanted'.")
 
 ;;; Database helpers
 ;; `total-review--path' returns a canonical existing source pathname.
@@ -135,12 +160,17 @@ without changing syntax highlighting or the text background."
 (cl-defun total-review--db-file (&optional (name total-review-profile))
   "Return the SQLite filename for profile NAME or the active profile."
   (unless (and (stringp name)
+               ;; This regex matches the following:
+               ;; beginning of string
+               ;; 1 alpha numeric (alnum)
+               ;; 0 or more alpha numerics, or _.-
+               ;; end string
                (string-match-p "\\`[[:alnum:]][[:alnum:]_.-]*\\'" name))
     (error "Invalid Total Review profile name: %S" name))
   (expand-file-name (concat name ".sqlite") total-review-directory))
 
 (defun total-review--project-key (&optional location)
-  "Return canonical project root for LOCATION, or an empty global key."
+  "Return canonical project root for LOCATION, or an empty string as the global key."
   (let* ((location (or location buffer-file-name default-directory))
          (source-dir (if (file-directory-p location)
                          location (file-name-directory (expand-file-name location))))
@@ -172,6 +202,9 @@ Close the connection even on failure; no connection survives a command."
 
 (defun total-review--db-paths (project-key)
   "Return saved source paths in PROJECT-KEY in the active profile."
+  ;; (mapcar #'car ...) just flattens the query results:
+  ;; (mapcar #'car '(("foo") ("bar") ("baz")))
+  ;; => ("foo" "bar" "baz")
   (mapcar #'car (total-review--db-query
                  "SELECT path FROM files WHERE project = ? ORDER BY path"
                  (list project-key))))
@@ -633,7 +666,8 @@ Do not change overlay positions or synchronize review data."
                           (error-message-string err))))))))
 
 (defun total-review--after-edit (&rest _)
-  "Schedule a Git-backed refresh, retaining overlays until it runs."
+  "Schedule a highlight refresh for a file reviewed against Git.
+Keep the existing overlays until the refresh runs."
   (when (and total-review-mode total-review--git-backed-p
              (not total-review--refresh-timer))
     (setq total-review--refresh-timer
