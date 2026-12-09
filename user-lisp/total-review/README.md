@@ -1,26 +1,19 @@
-# Total Review 0.4.1
+# Total Review 0.5.1
 
 Total Review is an Emacs package for tracking which lines of a
 text file you have personally reviewed. It leaves source files untouched, uses
 Emacs's diff integration to map unchanged lines across edits, and keeps review
 information in a central directory (not in Git).
 
-**Version 0.3.0 changes the meaning of a review baseline for Git-committed
-files.** A file that exists in `HEAD` is reviewed against its last committed
-contents, rather than an independently stored snapshot. Worktree edits cannot
-silently erase review progress. Files not yet committed to Git (or outside Git)
-continue using the earlier snapshot method.
-
-This version **does not read or migrate version 1 databases** from 0.2.x. It
-uses `.state` metadata files instead of the old `.el` metadata files, leaving
-existing data and snapshots in place but inactive. Back up the database before
-upgrading from older versions. There is no automatic migration.
+Total Review uses SQLite for storage. Each profile has one database
+file containing its project and global review records.
 
 ## Installation
 
 Put `total-review.el` in your `load-path`, then load it or configure it as a
-local package. This version targets Emacs 29.1 or later and uses external Git
-and a GNU-compatible `diff` command.
+local package. This version targets Emacs 29.1 or later **with built-in SQLite
+support** (`M-: (sqlite-available-p)` should return `t`). It also uses external
+Git and a GNU-compatible `diff` command.
 
 ```elisp
 (add-to-list 'load-path "~/.config/emacs/user-lisp/total-review/")
@@ -42,7 +35,7 @@ before saving any review marks.
 | `total-review-forget` | Select one or more saved files and erase review history, with confirmation; keep tracking status |
 | `total-review-forget-dired` | Forget review history for marked Dired files, keeping tracking status |
 | `total-review-forget-missing-files` | Forget review history for missing files in the current scope, keeping tracking status |
-| `total-review-forget-project` | Delete the entire current project database, including tracking, with confirmation |
+| `total-review-forget-project` | Delete all current project records in the active profile, including tracking, with confirmation |
 | `total-review-track-project` | Add eligible project files, with confirmation |
 | `total-review-track-dired` | Add marked Dired files |
 | `total-review-untrack-dired` | Exclude marked Dired files, preserving progress |
@@ -87,7 +80,7 @@ current file without the selection prompt.
 
 `total-review-forget-dired` uses marked local regular files (or the file at
 point), ignores files without saved records, and confirms once. Each file's
-own database in the active profile is used, just as with Dired tracking.
+own project or global scope in the active profile is used, just as with Dired tracking.
 `total-review-forget-missing-files` selects missing saved paths in the current
 project or global scope, including untracked records and paths whose parent
 folders have been removed. It checks for absence under an accessible parent
@@ -95,7 +88,7 @@ and confirms once; it does not assume an inaccessible directory was deleted.
 Both preserve tracking status.
 
 `total-review-forget-project` is a complete reset, not a bulk per-file forget.
-After confirmation, it deletes the entire current project's database in the
+After confirmation, it deletes all rows for the current project in the
 active profile, including tracking, saved history and snapshots. It disables
 highlighting and cancels pending refreshes in affected open buffers. Source
 files and unsaved edits are untouched, as are other projects, other profiles,
@@ -191,15 +184,14 @@ The widths expand as needed for larger project-wide totals.
 ## Snapshot fallback
 
 For a file outside Git or not yet committed in the repository's `HEAD`, Total
-Review uses its original approach: it saves a plain-text snapshot plus review
-bits, updating them when the buffer changes. Unsaved edits also participate
+Review uses its original approach: it saves snapshot text and review bits together in a SQLite record, updating them when the buffer changes. Unsaved edits also participate
 in this comparison. New or changed lines become unreviewed, and unchanged
 lines inherit their bits. An empty file is still tracked.
 
 When a snapshot-backed file first appears in a Git commit, the next review
 operation transfers its existing bits to that committed baseline, switches its
-backend to Git, and removes the old snapshot after successfully saving the new
-metadata. No explicit conversion command is needed.
+backend to Git, and replaces the old snapshot and flags in one atomic SQLite
+write. No explicit conversion command is needed.
 
 Tracked snapshot-backed files confirmed missing are still automatically forgotten when
 `total-review-report`, `total-review-random-project`, or
@@ -245,36 +237,44 @@ Use `total-review-switch-profile` to change it interactively. The location of
 all databases remains centralized.
 
 `total-review-forget-profile` offers completion over existing profiles, including
-`"default"` if its database exists. After confirmation, it deletes the entire
-selected profile directory: all project and global databases, tracking flags,
-snapshots, and committed review history. Other profiles are left alone. If the
-active profile is deleted, it remains selected with no saved data; open-buffer
-review highlighting is disabled and pending refresh timers are cancelled.
-New review activity can recreate the profile. Source files and unsaved edits
-are not changed.
+`"default"` if its database exists. After confirmation, it deletes the selected
+profile's SQLite file, including all project and global records. Other profiles
+are left alone. If the active profile is deleted, it remains selected with no
+saved data; open-buffer review highlighting is disabled and pending refresh
+timers are cancelled. New review activity can recreate the profile.
 
 The directory layout is:
 
 ```text
 ~/.config/emacs/total-review/
-    default/
-        global/
-        projects/<hash-of-project-root>/
-    first-pass/
-        global/
-        projects/<hash-of-project-root>/
+    default.sqlite
+    first-pass.sqlite
 ```
 
-Keep `total-review-directory` dedicated to Total Review: subdirectories with
-valid profile names are treated as profiles. No files are written
-in `.git/` or inside source repositories by Total Review. Each version 2
-metadata file is named `<hash-of-absolute-file-path>.state` and contains a Lisp
-property list. The `:tracked` flag controls inclusion in project-wide review;
-existing version 2 records without the flag are treated as tracked, so 0.3.x
-review data remains usable. Git records contain a path, repository root, Git-relative path,
-an active committed object ID, and a list of per-version flags and the commit
-where that version was first encountered. Snapshot records instead contain a
-snapshot filename and the current flags.
+Each profile has one table:
+
+```sql
+CREATE TABLE files (
+    project TEXT NOT NULL,
+    path TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (project, path)
+);
+```
+
+The project key is the canonical absolute project root (with trailing slash),
+or the empty string for files outside projects. The path is the canonical
+absolute source filename. No filename or project-root hashing is required.
+The state is a serialized Lisp plist: `:tracked` controls report inclusion,
+Git records contain version-specific flags and commit/object IDs, and snapshot
+records contain the source text and flags. SQLite writes the entire record
+atomically. Connections are opened for each operation and closed afterward;
+reading an absent profile never creates its database.
+
+Use `M-x sqlite-mode-open-file` to inspect a profile database in Emacs.
+Keep `total-review-directory` dedicated to Total Review. The database contains
+review information and, for non-Git files, copies of source text; it is not
+encrypted. Project deletion removes rows logically, not as a secure erase.
 
 A single Git review record may grow as more committed versions are encountered;
 there is currently no automatic pruning of historical review states.
@@ -296,11 +296,11 @@ Dired bypasses the binary/size filter.
 - Files are identified by canonical absolute pathname; source renames are not
   automatically carried over.
 - Multiple Emacs instances editing one database concurrently are unsupported.
+  SQLite serializes writes, but Total Review performs read/modify/write operations
+  that may overwrite concurrent changes. Close other sessions before deleting a profile.
 - Git working-tree filters, alternative encodings, and line-ending conversion
   can create unexpected diff mappings. Test those workflows before depending
   on their review coverage.
-- The old 0.2.x `.el` metadata and snapshots are ignored, not deleted or
-  migrated. You can keep a backup or remove them manually later.
 - Git commands and GNU diff run as subprocesses. Reports over very large
   repositories may be slower than with the snapshot-only backend.
 
