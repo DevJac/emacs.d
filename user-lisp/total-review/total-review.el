@@ -296,6 +296,11 @@ Close the connection even on failure; no connection survives a command."
 (defun total-review--git-info (path)
   "Return HEAD's committed file identity for PATH, or nil.
 The index and working tree are deliberately ignored."
+  ;; git rev-parse --show-toplevel finds the repository root.
+  ;; git rev-parse --verify HEAD resolves the current commit's ID.
+  ;; git rev-parse --verify HEAD:<path> resolves the object ID for the
+  ;; repository-relative path in that commit.
+  ;; git cat-file -t <object> reports its type so we can require a blob.
   (let* ((directory (file-name-directory path))
          (root (total-review--git-output directory "rev-parse" "--show-toplevel")))
     (when root
@@ -317,6 +322,9 @@ Signal an error when Git cannot read the historical object."
     (condition-case err
         (progn
           (with-current-buffer buffer
+            ;; git -C <root> cat-file blob <blob> writes the stored blob
+            ;; contents to stdout. The `t' destination tells `process-file'
+            ;; to insert the output into this temporary buffer.
             (unless (eq 0 (process-file "git" nil t nil
                                         "-C" root "cat-file" "blob" blob))
               (error "Git object %s is unavailable" blob))
@@ -343,8 +351,13 @@ Signal an error when Git cannot read the historical object."
 
 (defun total-review--git-ancestor-distance (root older newer)
   "Return commit distance from OLDER to NEWER in ROOT if ancestor, else nil."
+  ;; git -C <root> merge-base --is-ancestor <older> <newer> exits with
+  ;; status 0 if OLDER is an ancestor of NEWER.  Discard output; only
+  ;; the exit status matters.
   (when (eq 0 (process-file "git" nil nil nil "-C" root
                             "merge-base" "--is-ancestor" older newer))
+    ;; git rev-list --count <older>..<newer> counts commits reachable
+    ;; from NEWER but not from OLDER.
     (let ((count (total-review--git-output
                   root "rev-list" "--count" (concat older ".." newer))))
       (and count (string-to-number count)))))
