@@ -411,7 +411,7 @@
                          (total-review--database file-b))))))))
 
 (ert-deftest total-review-profile-is-a-string ()
-  "Profile settings use a plain string and retain existing database paths."
+  "Profile settings use a plain string and map to sibling directories."
   (total-review-tests--sandbox
     (should (equal total-review-profile "default"))
     (should (eq (get 'total-review-profile 'custom-type) 'string))
@@ -419,7 +419,7 @@
                    (expand-file-name "default/" total-review-directory)))
     (setq total-review-profile "first-pass")
     (should (equal (total-review--profile-root)
-                   (expand-file-name "named/first-pass/" total-review-directory)))
+                   (expand-file-name "first-pass/" total-review-directory)))
     (should (equal (total-review--profile-label) "first-pass"))
     (dolist (bad '("" "../escape" "nested/name" default (named "old-style")))
       (let ((total-review-profile bad))
@@ -439,7 +439,10 @@
             (total-review-switch-profile "second-pass")
             (should (equal total-review-profile "second-pass"))
             (should-not (total-review--load (total-review--path)))
+            (should (equal (total-review--known-profiles) '("default")))
             (total-review-track)
+            (should (equal (total-review--known-profiles)
+                           '("default" "second-pass")))
             (should (equal (total-review-tests--working-flags) "00"))
             (total-review-switch-profile "default")
             (should (equal total-review-profile "default"))
@@ -2101,15 +2104,15 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
                     :type 'user-error))))
 
 (ert-deftest total-review-forget-profile-refuses-symlinks ()
-  "Never follow a symlink to an external profile or named-profile directory."
+  "Never follow a symlink to an external profile directory."
   (total-review-tests--sandbox
     (let* ((external (expand-file-name "external/" total-review-tests--sources))
            (marker (total-review-tests--write (expand-file-name "keep" external) "keep"))
            (default-root (directory-file-name (total-review--profile-root)))
-           (named-root (expand-file-name "named" total-review-directory)))
-      (make-symbolic-link (directory-file-name external) default-root)
-      (make-symbolic-link (directory-file-name external) named-root)
+           (second-root (expand-file-name "second" total-review-directory)))
       (make-directory (expand-file-name "second/" external))
+      (make-symbolic-link (directory-file-name external) default-root)
+      (make-symbolic-link (expand-file-name "second" external) second-root)
       (cl-letf (((symbol-function 'yes-or-no-p)
                  (lambda (&rest _) (ert-fail "Unexpected confirmation"))))
         (should-error (total-review-forget-profile "default") :type 'user-error)

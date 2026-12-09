@@ -260,13 +260,13 @@ The directory layout is:
     default/
         global/
         projects/<hash-of-project-root>/
-    named/
-        first-pass/
-            global/
-            projects/<hash-of-project-root>/
+    first-pass/
+        global/
+        projects/<hash-of-project-root>/
 ```
 
-The location is controlled by `total-review-directory`. No files are written
+Keep `total-review-directory` dedicated to Total Review: subdirectories with
+valid profile names are treated as profiles. No files are written
 in `.git/` or inside source repositories by Total Review. Each version 2
 metadata file is named `<hash-of-absolute-file-path>.state` and contains a Lisp
 property list. The `:tracked` flag controls inclusion in project-wide review;

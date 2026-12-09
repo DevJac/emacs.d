@@ -62,14 +62,18 @@
 
 (defcustom total-review-directory
   (locate-user-emacs-file "total-review/")
-  "Root directory for Total Review databases."
+  "Dedicated directory containing all Total Review profile directories."
   :type 'directory
   :group 'total-review)
 
 (defcustom total-review-profile "default"
   "Name of the active review profile.
 Each profile contains one database per project and a global fallback.
-Use the default profile name or any other valid string name."
+Use the default profile name or any other valid string name.
+
+Profile names must begin with an alpha numeric character, followed by
+0 or more alpha numeric characters, underscores, periods, and
+hyphens."
   :type 'string
   :group 'total-review)
 
@@ -127,13 +131,11 @@ without changing syntax highlighting or the text background."
   "Return the root directory for the active review profile."
   (let ((name total-review-profile))
     (unless (and (stringp name)
+                 ;; Profile names must begin with an alpha numeric (alnum),
+                 ;; then 0 or more alnum, _ . or -
                  (string-match-p "\\`[[:alnum:]][[:alnum:]_.-]*\\'" name))
       (error "Invalid Total Review profile name: %S" name))
-    (expand-file-name
-     (if (equal name "default")
-         "default/"
-       (concat "named/" name "/"))
-     total-review-directory)))
+    (expand-file-name (concat name "/") total-review-directory)))
 
 (defun total-review--profile-label ()
   "Return a readable name for the active profile."
@@ -1562,16 +1564,16 @@ snapshot for other files, even when visiting buffers have unsaved edits."
     (pop-to-buffer out)))
 
 (defun total-review--known-profiles ()
-  "Return names of existing profiles, including default."
-  (let ((named-dir (expand-file-name "named/" total-review-directory)))
-    (cons "default"
-          (when (file-directory-p named-dir)
-            (cl-remove-if-not
-             (lambda (name)
-               (and (file-directory-p (expand-file-name name named-dir))
-                    (string-match-p
-                     "\\`[[:alnum:]][[:alnum:]_.-]*\\'" name)))
-             (directory-files named-dir nil "^[^.].*" t))))))
+  "Return names of existing profiles, always including default."
+  (cons "default"
+        (when (file-directory-p total-review-directory)
+          (cl-remove-if-not
+           (lambda (name)
+             (and (not (equal name "default"))
+                  (file-directory-p
+                   (expand-file-name name total-review-directory))))
+           (directory-files total-review-directory nil
+                            "\\`[[:alnum:]][[:alnum:]_.-]*\\'" t)))))
 
 (defun total-review--refresh-open-buffers ()
   "Re-evaluate review mode in open buffers after a profile change."
@@ -1631,12 +1633,8 @@ source files are not modified."
   (let* ((directory (let ((total-review-profile name))
                       (total-review--profile-root)))
          (active (equal name total-review-profile)))
-    ;; Do not recursively delete through a symlink in the profile layout.
-    (when (or (file-symlink-p (directory-file-name directory))
-              (and (not (equal name "default"))
-                   (file-symlink-p
-                    (directory-file-name
-                     (file-name-directory (directory-file-name directory))))))
+    ;; Do not recursively delete through a symlink to a profile directory.
+    (when (file-symlink-p (directory-file-name directory))
       (user-error "Refusing to delete a symbolic-link review database"))
     (if (not (file-directory-p directory))
         (progn (message "Total Review: no saved database for profile %s" name)
