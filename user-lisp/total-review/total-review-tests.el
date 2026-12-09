@@ -2,23 +2,54 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'recentf)
+(require 'saveplace)
 (require 'total-review)
 
 (defvar total-review-tests--sources nil
   "Temporary source directory for the current test sandbox.")
 
+(defun total-review-tests--recentf-exclusions (&rest directories)
+  "Return Recentf exclusions for files under DIRECTORIES."
+  (mapcar (lambda (directory)
+            (concat "\\`" (regexp-quote
+                           (file-name-as-directory
+                            (recentf-expand-file-name directory)))))
+          (delete-dups (append directories (mapcar #'file-truename directories)))))
+
 (defmacro total-review-tests--sandbox (&rest body)
-  "Execute BODY with a fresh Total Review database and source directory."
+  "Execute BODY with temporary review data and global mode initially off."
   (declare (indent 0) (debug t))
-  `(let* ((total-review-directory (make-temp-file "total-review-db-" t))
-          (total-review-profile "default")
-          (total-review-tests--sources (make-temp-file "total-review-src-" t)))
-     (unwind-protect
-         (progn ,@body)
-       (when (bound-and-true-p global-total-review-mode)
-         (global-total-review-mode -1))
-       (delete-directory total-review-directory t)
-       (delete-directory total-review-tests--sources t))))
+  (let ((was-enabled (make-symbol "was-enabled")))
+    `(let ((,was-enabled global-total-review-mode))
+       (unwind-protect
+           (progn
+             (when ,was-enabled
+               (global-total-review-mode -1))
+             (let* ((total-review-directory (make-temp-file "total-review-db-" t))
+                    (total-review-profile "default")
+                    (total-review-tests--sources (make-temp-file "total-review-src-" t)))
+               (unwind-protect
+                   (let ((recentf-exclude
+                          (append (total-review-tests--recentf-exclusions
+                                   total-review-directory total-review-tests--sources)
+                                  recentf-exclude))
+                         ;; Keep Save Place enabled without using the user's history.
+                         (save-place-alist nil)
+                         (save-place-loaded t)
+                         (save-place-file
+                          (expand-file-name "places" total-review-directory))
+                         (make-backup-files nil)
+                         (auto-save-default nil))
+                     (save-window-excursion
+                       ,@body))
+                 (when global-total-review-mode
+                   (global-total-review-mode -1))
+                 (delete-directory total-review-directory t)
+                 (delete-directory total-review-tests--sources t))))
+         ;; Re-enable against the caller's database and profile, not the sandbox.
+         (when ,was-enabled
+           (global-total-review-mode 1))))))
 
 (defun total-review-tests--write (path text)
   "Write TEXT to PATH, returning PATH."
@@ -708,6 +739,45 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
                                    (overlay-get ov 'total-review-overlay))
                                  (overlays-in (point-min) (point-max)))))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(ert-deftest total-review-sandbox-isolates-file-history ()
+  (let ((recentf-list '("/example/existing.el"))
+        (recentf-filename-handlers nil)
+        (recentf-exclude '("existing-exclusion"))
+        (save-place-alist '(("/example/existing.el" . 12)))
+        (save-place-ignore-files-regexp nil))
+    (total-review-tests--sandbox
+      (let* ((path (total-review-tests--write
+                    (expand-file-name "history.el" total-review-tests--sources)
+                    "one\ntwo\n"))
+             (buffer (find-file-noselect path)))
+        (unwind-protect
+            (with-current-buffer buffer
+              ;; Exercise the history functions even when their modes are off.
+              (recentf-add-file buffer-file-name)
+              (should (equal recentf-list '("/example/existing.el")))
+              (should (member "existing-exclusion" recentf-exclude))
+              (goto-char (point-max))
+              (setq-local save-place-mode t)
+              (save-place-to-alist)
+              (should (= (cdar save-place-alist) (point))))
+          (kill-buffer buffer))))
+    (should (equal recentf-list '("/example/existing.el")))
+    (should (equal recentf-exclude '("existing-exclusion")))
+    (should (equal save-place-alist '(("/example/existing.el" . 12))))))
+
+(ert-deftest total-review-sandbox-restores-global-mode ()
+  (total-review-tests--sandbox
+    (total-review-tests--sandbox
+      (global-total-review-mode 1))
+    (should-not global-total-review-mode)
+    (global-total-review-mode 1)
+    (should (eq (catch 'sandbox-exit
+                  (total-review-tests--sandbox
+                    (should-not global-total-review-mode)
+                    (throw 'sandbox-exit :exited)))
+                :exited))
+    (should global-total-review-mode)))
 
 (ert-deftest total-review-global-mode-activates-tracked-files ()
   (total-review-tests--sandbox
