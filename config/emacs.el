@@ -76,5 +76,8 @@
 ;; Some commands put double spaces between sentences; disable that.
 (setq sentence-end-double-space nil)
 
+;; Enable word-wrap in certain modes
+(add-hook 'text-mode-hook #'my/line-wrap-word)
+
 ;; Start at Notes/inbox.org
 (setq initial-buffer-choice "~/Notes/inbox.org")
