@@ -568,6 +568,16 @@ Only unchanged lines keep their review status."
         (old-processed 0)
         (new-processed 0)
         (old-count (length old-flags)))
+    ;; Walk the hunks in order, tracking how many lines we've
+    ;; processed in each version. The gap before each hunk contains
+    ;; unchanged lines: check that the gaps are the same length, then
+    ;; copy the flags in lockstep, even if the old and new line
+    ;; numbers differ. Next, skip the hunk's range on each side
+    ;; without copying. An empty range sits after its stated line and
+    ;; consumes no lines. Inserted or replaced lines keep their
+    ;; initial 0 (unreviewed). After the last hunk, check that the
+    ;; remaining lengths match and copy the flags for that unchanged
+    ;; tail.
     (dolist (hunk hunks)
       (pcase-let ((`(,old-start ,old-size ,new-start ,new-size) hunk))
         ;; Zero-size ranges are positioned after the given line.
