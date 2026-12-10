@@ -370,11 +370,11 @@ version, conservatively re-diffing it against the new committed content."
         (root (plist-get info :root))
         (head (plist-get info :head))
         chosen distance)
-    (dolist (entry versions)
+    (dolist (candidate-version versions)
       (let ((n (total-review--git-ancestor-distance
-                root (plist-get entry :commit) head)))
+                root (plist-get candidate-version :commit) head)))
         (when (and n (or (not distance) (< n distance)))
-          (setq chosen entry distance n))))
+          (setq chosen candidate-version distance n))))
     (or chosen (total-review--git-version state (plist-get state :active))
         (car versions))))
 
@@ -513,6 +513,37 @@ if diff reports binary changes, errors, or unexpected output."
                              (re-search-forward "^Binary files .* differ" nil t)))
               (error "Diff failed or reported binary files; review data unchanged"))
             (goto-char (point-min))
+            ;; Unified diff hunk headers use @@ -OLD[,COUNT] +NEW[,COUNT] @@.
+            ;; An omitted count means 1; a count of 0 means an empty range.
+            ;;
+            ;; The meaning of the starting number depends on the count:
+            ;; - Nonzero count: the line at which the range begins.
+            ;; - Zero count: the gap immediately AFTER the specified line.
+            ;;
+            ;;   5,2  Lines 5 and 6.
+            ;;   5,1  Line 5 only.
+            ;;   5    Line 5 only (implicit count of 1).
+            ;;   5,0  The gap between lines 5 and 6.
+            ;;   0,0  The gap before line 1 (after imaginary line 0).
+            ;;
+            ;; Examples of complete hunks:
+            ;;
+            ;;   @@ -5 +5 @@
+            ;;   Replace old line 5 with new line 5.
+            ;;
+            ;;   @@ -5,0 +6,2 @@
+            ;;   Insert two lines after old line 5.
+            ;;   The inserted lines become new lines 6 and 7.
+            ;;
+            ;;   @@ -5,2 +4,0 @@
+            ;;   Delete old lines 5 and 6.
+            ;;   The resulting gap is immediately after new line 4.
+            ;;
+            ;;   @@ -0,0 +1,2 @@
+            ;;   Insert two lines at the beginning of the file.
+            ;;
+            ;;   @@ -1,2 +0,0 @@
+            ;;   Delete the first two lines of the file.
             (while (re-search-forward
                     "^@@ -\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? +\\+\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? @@"
                     nil t)
