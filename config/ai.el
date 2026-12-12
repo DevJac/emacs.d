@@ -3,6 +3,10 @@
 (use-package gptel
   :ensure t
   :config
+  ;; Setup style of chat buffers
+  (setq gptel-default-mode 'org-mode)
+  (setf (alist-get 'org-mode gptel-prompt-prefix-alist) "You:\n")
+  (setf (alist-get 'org-mode gptel-response-prefix-alist) "Agent:\n\n")
   (setq gptel-backend
         ;; We used to configure ChatGPT like this. We needed to pass
         ;; the custom request-params to enable ChatGPT-side web tools.
