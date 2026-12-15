@@ -57,6 +57,25 @@
   (with-temp-file path (insert text))
   path)
 
+(defun total-review-tests--write-committed (path text)
+  "Write TEXT to PATH and commit it in a fixture repository in its directory."
+  (unless (executable-find "git") (ert-skip "Git is unavailable"))
+  (total-review-tests--write path text)
+  (let ((root (file-name-directory path)))
+    (unless (file-directory-p (expand-file-name ".git" root))
+      (total-review-tests--git root "init" "-q"))
+    (total-review-tests--git root "add" "--" (file-name-nondirectory path))
+    (total-review-tests--git root "-c" "user.name=Total Review Tests"
+                             "-c" "user.email=total-review@example.invalid"
+                             "-c" "commit.gpgsign=false"
+                             "commit" "-q" "-m" "fixture"))
+  path)
+
+(defun total-review-tests--stored-flags (path &optional project-key)
+  "Return saved flags for PATH's current committed blob."
+  (cdr (assoc (plist-get (total-review--git-info path) :blob)
+              (plist-get (total-review--load path project-key) :versions))))
+
 (defun total-review-tests--working-flags ()
   "Return the working-line flags from synchronizing the current buffer."
   (plist-get (total-review--sync) :working))
@@ -107,39 +126,11 @@
     (insert "two")
     (should (= (total-review--line-count) 2))))
 
-(ert-deftest total-review-live-sync ()
-  "The snapshot follows edits while preserving unchanged review flags."
-  (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
-                  (expand-file-name "sample.el" total-review-tests--sources)
-                  "alpha\nbeta\ngamma\n"))
-           (buffer (find-file-noselect path)))
-      (unwind-protect
-          (with-current-buffer buffer
-            (total-review-track)
-            (should (equal (total-review-tests--working-flags) "000"))
-            (forward-line 1)
-            (total-review-mark-reviewed)
-            (should (equal (total-review-tests--working-flags) "010"))
-            (goto-char (point-min))
-            (insert "new\n")
-            (should (equal (total-review-tests--working-flags) "0010"))
-            (goto-char (point-min))
-            (forward-line 2)
-            (insert "changed-")
-            (should (equal (total-review-tests--working-flags) "0000"))
-            (should (equal
-                     (plist-get (total-review--load (total-review--path)) :flags)
-                     "0000")))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer (set-buffer-modified-p nil))
-          (kill-buffer buffer))))))
-
 (ert-deftest total-review-mark-and-unmark-deactivate-region ()
   "Marking and unmarking preserve text, point and mark, but clear selection."
   (total-review-tests--sandbox
     (let* ((text "alpha\nbeta\ngamma\n")
-           (path (total-review-tests--write
+           (path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   text))
            (buffer (find-file-noselect path)))
@@ -186,7 +177,7 @@
   "Untracking changes scope only; retracking restores progress."
   (total-review-tests--sandbox
     (let* ((text "alpha\nbeta\n")
-           (path (total-review-tests--write
+           (path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources) text))
            (buffer (find-file-noselect path)))
       (unwind-protect
@@ -197,11 +188,11 @@
             (let* ((canonical (total-review--path))
                    (project-key (total-review--project-key canonical))
                    (state (total-review--load canonical project-key))
-                   (snapshot (plist-get state :snapshot)))
+                   (versions (plist-get state :versions)))
               (cl-letf (((symbol-function 'yes-or-no-p)
                          (lambda (&rest _) (ert-fail "Untracking is nondestructive"))))
                 (should (total-review-untrack)))
-              (should (equal (plist-get (total-review--load canonical project-key) :snapshot) snapshot))
+              (should (equal (plist-get (total-review--load canonical project-key) :versions) versions))
               (should-not (plist-get (total-review--load canonical) :tracked))
               (should-not (plist-get (total-review--collect project-key) :entries))
               (should total-review-mode)
@@ -217,7 +208,7 @@
 (ert-deftest total-review-forget-cancel-preserves-everything ()
   "Declining confirmation leaves tracking and highlighting unchanged."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   "alpha\nbeta\n"))
            (buffer (find-file-noselect path)))
@@ -227,12 +218,10 @@
             (total-review-mode 1)
             (let* ((canonical (total-review--path))
                    (project-key (total-review--project-key canonical))
-                   (state (total-review--load canonical project-key))
-                   (snapshot (plist-get state :snapshot)))
+                   (state (total-review--load canonical project-key)))
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
                 (should-not (total-review-forget)))
               (should (equal (total-review--load canonical project-key) state))
-              (should (equal (plist-get state :snapshot) snapshot))
               (should (total-review--load canonical project-key))
               (should total-review-mode)
               (should (cl-some
@@ -243,7 +232,7 @@
 (ert-deftest total-review-untrack-untracked-file-errors ()
   "An untracked file cannot be accidentally removed by this command."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   "alpha\n"))
            (buffer (find-file-noselect path)))
@@ -259,7 +248,7 @@
 (ert-deftest total-review-untrack-preserves-other-profiles ()
   "Untracking in one profile does not delete another profile's data."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   "alpha\nbeta\n"))
            (buffer (find-file-noselect path)))
@@ -272,7 +261,7 @@
                    (default-state (total-review--load canonical)))
               (let ((total-review-profile "second-pass"))
                 (total-review-track)
-                (should (equal (plist-get (total-review--load canonical) :flags)
+                (should (equal (total-review-tests--stored-flags canonical)
                                "00"))
                 (total-review-untrack)
                 (should-not (plist-get (total-review--load canonical) :tracked)))
@@ -282,114 +271,31 @@
               (should (equal (total-review-tests--working-flags) "10"))))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
-(ert-deftest total-review-deleted-file-forgotten-on-collect ()
-  "A missing file is removed from the active database on the next scan."
-  (total-review-tests--sandbox
-    (let* ((missing (total-review-tests--write
-                     (expand-file-name "missing.el" total-review-tests--sources)
-                     "one\ntwo\n"))
-           (survivor (total-review-tests--write
-                      (expand-file-name "survivor.el" total-review-tests--sources)
-                      "three\n")))
-      (total-review--track-path missing)
-      (total-review--track-path survivor)
-      (let ((project-key (total-review--project-key missing)))
-        (delete-file missing)
-        (let ((stats (total-review--collect project-key)))
-          (should (= (plist-get stats :forgotten) 1))
-          (should (= (plist-get stats :total) 1))
-          (should (= (length (plist-get stats :entries)) 1))
-          (should-not (plist-get stats :errors)))
-        (should-not (total-review--load missing project-key))
-        (should (total-review--load survivor project-key))
-        (should (= (plist-get (total-review--collect project-key) :forgotten) 0))))))
-
-(ert-deftest total-review-deleted-file-preserves-other-profile ()
-  "Missing file cleanup only touches the profile being scanned."
-  (total-review-tests--sandbox
-    (let ((path (total-review-tests--write
-                 (expand-file-name "vanished.el" total-review-tests--sources)
-                 "value\n")))
-      (total-review--track-path path)
-      (let ((total-review-profile "second-pass"))
-        (total-review--track-path path))
-      (delete-file path)
-      (should (= (plist-get (total-review--collect
-                             (total-review--project-key path)) :forgotten) 1))
-      (should-not (total-review--load path))
-      (let ((total-review-profile "second-pass"))
-        (should (total-review--load path))
-        (should (= (plist-get (total-review--collect
-                               (total-review--project-key path)) :forgotten) 1))
-        (should-not (total-review--load path))))))
-
-(ert-deftest total-review-deleted-file-with-inaccessible-parent-kept ()
-  "A missing path without an accessible parent is not pruned."
-  (total-review-tests--sandbox
-    (let ((path (total-review-tests--write
-                 (expand-file-name "unavailable.el" total-review-tests--sources)
-                 "value\n")))
-      (total-review--track-path path)
-      (let ((state (total-review--load path)))
-        (delete-file path)
-        (cl-letf (((symbol-function 'file-accessible-directory-p)
-                   (lambda (&rest _) nil)))
-          (let ((stats (total-review--collect (total-review--project-key path))))
-            (should (= (plist-get stats :forgotten) 0))
-            (should (= (length (plist-get stats :errors)) 1))))
-        (should (equal (total-review--load path) state))))))
-
-(ert-deftest total-review-deleted-file-disables-visiting-highlights ()
-  "A deleted tracked file is forgotten even if its buffer is still open."
-  (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
-                  (expand-file-name "opened.el" total-review-tests--sources)
-                  "value\n"))
-           (buffer (find-file-noselect path)))
-      (unwind-protect
-          (with-current-buffer buffer
-            (total-review-track)
-            (total-review-mode 1)
-            (should total-review-mode)
-            (delete-file path)
-            (should (= (plist-get (total-review--collect
-                                   (total-review--project-key path)) :forgotten)
-                       1))
-            (should-not total-review-mode)
-            (should-not total-review--wanted)
-            (should-not
-             (cl-some (lambda (ov) (overlay-get ov 'total-review-overlay))
-                      (overlays-in (point-min) (point-max)))))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer (set-buffer-modified-p nil))
-          (kill-buffer buffer))))))
-
 (ert-deftest total-review-empty-file-is-not-forgotten ()
   "An existing zero-line file must remain tracked."
   (total-review-tests--sandbox
-    (let ((path (total-review-tests--write
+    (let ((path (total-review-tests--write-committed
                  (expand-file-name "empty.el" total-review-tests--sources)
-                 "value\n")))
+                 "")))
       (total-review--track-path path)
-      (total-review-tests--write path "")
       (let ((stats (total-review--collect (total-review--project-key path))))
-        (should (= (plist-get stats :forgotten) 0))
         (should (= (plist-get stats :total) 0))
         (should (total-review--load path))))))
 
 (ert-deftest total-review-untrack-dired-marked-files ()
   "Bulk untrack excludes only marked files without erasing progress."
   (total-review-tests--sandbox
-    (let* ((one (total-review-tests--write
+    (let* ((one (total-review-tests--write-committed
                  (expand-file-name "one.el" total-review-tests--sources) "one\n"))
-           (two (total-review-tests--write
+           (two (total-review-tests--write-committed
                  (expand-file-name "two.el" total-review-tests--sources) "two\n"))
-           (extra (total-review-tests--write
+           (extra (total-review-tests--write-committed
                    (expand-file-name "extra.el" total-review-tests--sources) "extra\n"))
            (project-key (total-review--project-key one)))
       (mapc #'total-review--track-path (list one two extra))
       (let ((state (total-review--load one)))
-        (total-review--write-state one (plist-put state :flags "1") project-key))
+        (setcdr (car (plist-get state :versions)) "1")
+        (total-review--write-state one state project-key))
       (require 'dired)
       (cl-letf (((symbol-function 'derived-mode-p) (lambda (&rest _) t))
                 ((symbol-function 'dired-get-marked-files)
@@ -401,7 +307,7 @@
       (should-not (plist-get (total-review--load one) :tracked))
       (should-not (plist-get (total-review--load two) :tracked))
       (should (plist-get (total-review--load extra) :tracked))
-      (should (equal (plist-get (total-review--load one) :flags) "1"))
+      (should (equal (total-review-tests--stored-flags one) "1"))
       (should (equal (plist-get (total-review--enumerate project-key) :paths)
                      (list extra)))
       (should (file-exists-p one))
@@ -453,7 +359,7 @@
 
 (ert-deftest total-review-profiles-independent ()
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   "first\nsecond\n"))
            (buffer (find-file-noselect path)))
@@ -478,7 +384,7 @@
 (ert-deftest total-review-profile-switch-restores-manual-highlighting ()
   "Manual highlighting returns when a previously tracked profile is restored."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   "alpha\nbeta\n"))
            (buffer (find-file-noselect path)))
@@ -506,29 +412,26 @@
 (ert-deftest total-review-binary-diff-fails-closed ()
   "An explicitly tracked binary file must never silently transfer flags."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "binary.dat" total-review-tests--sources)
                   (concat "alpha" (string 0) "beta")))
            (buffer (find-file-noselect path)))
       (unwind-protect
           (with-current-buffer buffer
             (total-review-track)
-            (let* ((before (total-review--load (total-review--path)))
-                   (snapshot (plist-get before :snapshot)))
+            (let ((before (total-review--load (total-review--path))))
               (goto-char (point-min))
               (insert "changed")
               (should-error (total-review--sync))
               (let ((after (total-review--load (total-review--path))))
-                (should (equal (plist-get after :snapshot) snapshot))
-                (should (equal (plist-get after :flags)
-                               (plist-get before :flags))))))
+                (should (equal before after)))))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer (set-buffer-modified-p nil))
           (kill-buffer buffer))))))
 
 (ert-deftest total-review-file-filter ()
   (total-review-tests--sandbox
-    (let ((txt (total-review-tests--write
+    (let ((txt (total-review-tests--write-committed
                 (expand-file-name "sample.el" total-review-tests--sources)
                 "hello\n"))
           (binary (total-review-tests--write
@@ -549,7 +452,7 @@
   "Automatic exclusions identify a specific reason for every skipped file."
   (total-review-tests--sandbox
     (let* ((root total-review-tests--sources)
-           (txt (total-review-tests--write (expand-file-name "source.el" root)
+           (txt (total-review-tests--write-committed (expand-file-name "source.el" root)
                                            "code\n"))
            (binary (total-review-tests--write (expand-file-name "image.png" root)
                                               "plain text with binary extension"))
@@ -574,7 +477,7 @@
   (total-review-tests--sandbox
     (let* ((root (file-name-as-directory
                   (expand-file-name "project" total-review-tests--sources)))
-           (source (total-review-tests--write (expand-file-name "main.el" root)
+           (source (total-review-tests--write-committed (expand-file-name "main.el" root)
                                               "foo\n"))
            (binary (total-review-tests--write (expand-file-name "icon.png" root)
                                               "xyz"))
@@ -603,7 +506,7 @@
   (total-review-tests--sandbox
     (let* ((root (file-name-as-directory
                   (expand-file-name "project" total-review-tests--sources)))
-           (source (total-review-tests--write (expand-file-name "main.el" root)
+           (source (total-review-tests--write-committed (expand-file-name "main.el" root)
                                               "foo\n"))
            (binary (total-review-tests--write (expand-file-name "icon.png" root)
                                               "xyz"))
@@ -631,11 +534,11 @@
   (total-review-tests--sandbox
     (let* ((root (file-name-as-directory
                   (expand-file-name "project" total-review-tests--sources)))
-           (one (total-review-tests--write (expand-file-name "one.el" root)
+           (one (total-review-tests--write-committed (expand-file-name "one.el" root)
                                            "a\nb\n"))
-           (two (total-review-tests--write (expand-file-name "two.el" root)
+           (two (total-review-tests--write-committed (expand-file-name "two.el" root)
                                            "c\n"))
-           (binary (total-review-tests--write (expand-file-name "logo.png" root)
+           (binary (total-review-tests--write-committed (expand-file-name "logo.png" root)
                                               "not text"))
            (default-directory root))
       (cl-letf (((symbol-function 'project-current)
@@ -652,14 +555,14 @@
           (should (= (plist-get stats :pending) 3))
           (should (= (plist-get stats :total) 3)))))))
 
-(ert-deftest total-review-track-project-forgets-missing-files ()
-  "Project tracking scans its database even when no new files are added."
+(ert-deftest total-review-track-project-retains-missing-files ()
+  "Project tracking retains missing committed files."
   (total-review-tests--sandbox
     (let* ((root (file-name-as-directory
                   (expand-file-name "project" total-review-tests--sources)))
-           (old (total-review-tests--write (expand-file-name "old.el" root)
+           (old (total-review-tests--write-committed (expand-file-name "old.el" root)
                                            "old\n"))
-           (current (total-review-tests--write
+           (current (total-review-tests--write-committed
                      (expand-file-name "current.el" root) "current\n"))
            (default-directory root))
       (cl-letf (((symbol-function 'project-current)
@@ -672,7 +575,7 @@
         (total-review--track-path current)
         (delete-file old)
         (total-review-track-project)
-        (should-not (total-review--load old))
+        (should (total-review--load old))
         (should (total-review--load current))))))
 
 (ert-deftest total-review-project-tracking-does-not-prompt-for-temp-buffers ()
@@ -681,9 +584,9 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
   (total-review-tests--sandbox
     (let* ((root (file-name-as-directory
                   (expand-file-name "project" total-review-tests--sources)))
-           (one (total-review-tests--write
+           (one (total-review-tests--write-committed
                  (expand-file-name "one.el" root) "one\n"))
-           (two (total-review-tests--write
+           (two (total-review-tests--write-committed
                  (expand-file-name "two.el" root) "two\n"))
            (default-directory root)
            (original-kill-buffer (symbol-function 'kill-buffer))
@@ -716,7 +619,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 
 (ert-deftest total-review-overlays-highlight-pending ()
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   "a\nb\n"))
            (buffer (find-file-noselect path)))
@@ -777,7 +680,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 
 (ert-deftest total-review-global-mode-activates-tracked-files ()
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources)
                   "a\nb\n"))
            (buffer (find-file-noselect path)))
@@ -793,10 +696,10 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 (ert-deftest total-review-random-scope-total ()
   "Project-wide data covers multiple files and stores pending counts."
   (total-review-tests--sandbox
-    (let* ((one (total-review-tests--write
+    (let* ((one (total-review-tests--write-committed
                  (expand-file-name "one.el" total-review-tests--sources)
                  "a\nb\n"))
-           (two (total-review-tests--write
+           (two (total-review-tests--write-committed
                  (expand-file-name "two.el" total-review-tests--sources)
                  "c\n"))
            (buf1 (find-file-noselect one))
@@ -1143,35 +1046,6 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
           (with-current-buffer buffer (set-buffer-modified-p nil))
           (kill-buffer buffer))))))
 
-(ert-deftest total-review-snapshot-edits-do-not-schedule-idle-refresh ()
-  "Snapshot review data remains unchanged until an explicit synchronization."
-  (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
-                  (expand-file-name "sample.el" total-review-tests--sources)
-                  "a\nb\n"))
-           (buffer (find-file-noselect path)))
-      (unwind-protect
-          (with-current-buffer buffer
-            (total-review-track)
-            (total-review-mode 1)
-            (goto-char (point-min))
-            (total-review-mark-reviewed)
-            (let ((state (total-review--load path)))
-              (insert "modified-")
-              (should-not total-review--refresh-timer)
-              (should-not total-review--git-backed-p)
-              (should (equal (total-review--load path) state))
-              ;; Even a stale Git-only callback cannot update a snapshot.
-              (setq total-review--git-backed-p t)
-              (total-review--idle-refresh buffer)
-              (should (equal (total-review--load path) state))
-              (should-not total-review--git-backed-p)
-              (save-buffer)
-              (should (equal (plist-get (total-review--load path) :flags) "00"))))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer (set-buffer-modified-p nil))
-          (kill-buffer buffer))))))
-
 (ert-deftest total-review-git-lines-based-on-head-not-working-tree ()
   "Unsaved edits never change Git review bits or the baseline line count."
   (total-review-tests--sandbox
@@ -1185,10 +1059,10 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
           (with-current-buffer buffer
             (total-review-track)
             (let ((state (total-review--load (total-review--path))))
-              (should (eq (plist-get state :backend) 'git))
-              (should (equal (plist-get state :active)
-                             (plist-get (total-review--git-info path) :blob)))
-              (should (equal (plist-get (car (plist-get state :versions)) :flags)
+              (should (plist-get state :versions))
+              (should (assoc (plist-get (total-review--git-info path) :blob)
+                             (plist-get state :versions)))
+              (should (equal (cdar (plist-get state :versions))
                              "000")))
             (total-review-mark-reviewed)
             (should (equal (total-review-tests--baseline-flags) "100"))
@@ -1203,11 +1077,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (total-review-mark-reviewed)
             (should (equal (total-review-tests--working-flags) "-100"))
             (should (equal (total-review-tests--baseline-flags) "100"))
-            (should (equal (plist-get
-                            (total-review--git-version
-                             (total-review--load (total-review--path))
-                             (plist-get (total-review--git-info path) :blob))
-                            :flags)
+            (should (equal (total-review-tests--stored-flags (total-review--path))
                            "100")))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer (set-buffer-modified-p nil))
@@ -1270,7 +1140,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (should (equal (total-review-tests--baseline-flags) "001"))
             (let ((state (total-review--load (total-review--path))))
               (should (= (length (plist-get state :versions)) 2))
-              (should (eq (plist-get state :backend) 'git))))
+              (should (plist-get state :versions))))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer (set-buffer-modified-p nil))
           (kill-buffer buffer))))))
@@ -1314,30 +1184,26 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
           (with-current-buffer buffer (set-buffer-modified-p nil))
           (kill-buffer buffer))))))
 
-(ert-deftest total-review-git-untracked-file-falls-back-and-converts ()
-  "An uncommitted file uses snapshots until its first commit."
+(ert-deftest total-review-git-requires-committed-file ()
+  "New files cannot be reviewed until their first commit."
   (total-review-tests--sandbox
     (let* ((root (total-review-tests--git-repo))
-           path buffer)
-      (total-review-tests--write (expand-file-name "anchor" root) "anchor\n")
-      (total-review-tests--git-commit root "initial")
-      (setq path (total-review-tests--write
-                  (expand-file-name "new.el" root) "first\nsecond\n"))
-      (setq buffer (find-file-noselect path))
+           (path (total-review-tests--write (expand-file-name "new.el" root) "a\nb\n"))
+           (buffer (find-file-noselect path)))
       (unwind-protect
           (with-current-buffer buffer
+            (total-review-tests--git root "add" "--all")
+            (should-error (total-review-track) :type 'user-error)
+            (should-error (total-review-mark-reviewed) :type 'user-error)
+            (should-error (total-review-mode 1) :type 'user-error)
+            (should-not total-review-mode)
+            (should-not (file-exists-p (total-review--db-file)))
+            (total-review-tests--git-commit root "first commit")
             (total-review-track)
-            (should (eq (plist-get (total-review--load (total-review--path))
-                                   :backend) 'snapshot))
+            (should (equal (total-review-tests--baseline-flags) "00"))
             (total-review-mark-reviewed)
-            (should (equal (total-review-tests--working-flags) "10"))
-            (total-review-tests--git-commit root "first appearance of new.el")
-            (should (equal (total-review-tests--working-flags) "10"))
-            (let ((state (total-review--load (total-review--path))))
-              (should (eq (plist-get state :backend) 'git))
-              (should (equal (plist-get (car (plist-get state :versions)) :flags)
-                             "10"))))
-        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+            (should (equal (total-review-tests--baseline-flags) "10")))
+        (kill-buffer buffer)))))
 
 (ert-deftest total-review-git-missing-working-file-preserves-state ()
   "Missing Git-backed paths are silently omitted without losing review bits."
@@ -1361,7 +1227,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
              (state (total-review--load path project-key)))
         (delete-file path)
         (let ((stats (total-review--collect project-key)))
-          (should (= (plist-get stats :forgotten) 0))
+
           (should-not (plist-get stats :errors))
           (should (= (plist-get stats :total) 2))
           (should (= (plist-get stats :reviewed) 0))
@@ -1394,7 +1260,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
         (let ((stats (total-review--collect project-key)))
           (should-not (plist-get stats :errors))
           (should-not (plist-get stats :entries))
-          (should (= (plist-get stats :forgotten) 0))
+
           (should (= (plist-get stats :total) 0))
           (should (= (plist-get stats :navigable) 0)))
         (should (equal (total-review--load path project-key) state))
@@ -1506,11 +1372,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (total-review-mark-reviewed)
             (should (equal (total-review-tests--baseline-flags) "101"))
             (should (equal (total-review-tests--working-flags) "-1-1"))
-            (should (equal (plist-get
-                            (total-review--git-version
-                             (total-review--load (total-review--path))
-                             (plist-get (total-review--git-info path) :blob))
-                            :flags)
+            (should (equal (total-review-tests--stored-flags (total-review--path))
                            "101")))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer (set-buffer-modified-p nil))
@@ -1545,11 +1407,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (total-review-mark-unreviewed)
             (should (equal (total-review-tests--baseline-flags) "010"))
             (should (equal (total-review-tests--working-flags) "0-0"))
-            (should (equal (plist-get
-                            (total-review--git-version
-                             (total-review--load (total-review--path))
-                             (plist-get (total-review--git-info path) :blob))
-                            :flags)
+            (should (equal (total-review-tests--stored-flags (total-review--path))
                            "010")))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer (set-buffer-modified-p nil))
@@ -1621,36 +1479,10 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
           (with-current-buffer buffer (set-buffer-modified-p nil))
           (kill-buffer buffer))))))
 
-(ert-deftest total-review-review-without-tracking-snapshot ()
-  "File-local review does not include a file in project-wide operations."
-  (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
-                  (expand-file-name "sample.el" total-review-tests--sources) "a\nb\n"))
-           (buffer (find-file-noselect path)))
-      (unwind-protect
-          (with-current-buffer buffer
-            (total-review-progress)
-            (total-review-mark-unreviewed)
-            (total-review-mode 1)
-            (should-not (total-review--load path))
-            (total-review-mark-reviewed)
-            (should (equal (total-review-tests--working-flags) "10"))
-            (should-not (plist-get (total-review--load path) :tracked))
-            (should-not (plist-get (total-review--collect (total-review--project-key path)) :entries))
-            (goto-char (point-min))
-            (insert "new\n")
-            (should (equal (total-review-tests--working-flags) "010"))
-            (should-not (plist-get (total-review--load path) :tracked))
-            (total-review-track)
-            (should (= (plist-get (total-review--collect (total-review--project-key path)) :reviewed) 1)))
-        (when (buffer-live-p buffer)
-          (with-current-buffer buffer (set-buffer-modified-p nil))
-          (kill-buffer buffer))))))
-
 (ert-deftest total-review-forget-preserves-tracking-and-mode ()
   "Forget resets history independently of tracking or highlighting."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources) "a\nb\n"))
            (buffer (find-file-noselect path)))
       (unwind-protect
@@ -1658,10 +1490,11 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (total-review-track)
             (total-review-mode 1)
             (total-review-mark-reviewed)
-            (let ((snapshot (plist-get (total-review--load path) :snapshot)))
+            (let ((blob (plist-get (total-review--git-info path) :blob)))
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
                 (should (total-review-forget)))
-              (should (equal (plist-get (total-review--load path) :snapshot) snapshot))
+              (should (equal (plist-get (total-review--load path) :versions)
+                             (list (cons blob "00"))))
               (should (plist-get (total-review--load path) :tracked))
               (should (equal (total-review-tests--working-flags) "00"))
               (should total-review-mode)
@@ -1687,7 +1520,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (total-review-progress)
             (insert "new\n")
             (let ((result (total-review--sync)))
-              (should (eq (plist-get (plist-get result :new-state) :backend) 'git))
+              (should (plist-get (plist-get result :new-state) :versions))
               (should (equal (plist-get result :working) "-00"))
               (should-not (total-review--load path)))
             (goto-char (point-min))
@@ -1720,7 +1553,8 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 (ert-deftest total-review-tracking-flag-explicit ()
   "Saved state must contain an explicit boolean tracking flag."
   (let* ((path "/example.el")
-         (state (list :path path :backend 'snapshot :snapshot "one\n" :flags "0")))
+         (state (list :git-root "/" :git-path "example.el"
+                      :versions '(("blob" . "0")))))
     (should-error (total-review--decode-state (prin1-to-string state) path))
     (dolist (tracked '(nil t))
       (let ((decoded (total-review--decode-state
@@ -1811,14 +1645,13 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (should (call-interactively #'total-review-forget))))
         (let ((state (total-review--load path project-key)))
           (should (plist-get state :tracked))
-          (should (= (length (plist-get state :versions)) 1))
-          (should (equal (plist-get (car (plist-get state :versions)) :flags) "000")))
+          (should-not (plist-get state :versions)))
         (should-not (file-exists-p path))))))
 
 (ert-deftest total-review-forget-prefix-uses-current-file ()
   "The prefix argument bypasses completion but still confirms."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources) "a\nb\n"))
            (buffer (find-file-noselect path))
            (current-prefix-arg '(4)))
@@ -1836,7 +1669,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 (ert-deftest total-review-forget-empty-selection-does-not-reset-current-file ()
   "An empty interactive selection never falls back to the current file."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources) "a\nb\n"))
            (buffer (find-file-noselect path))
            (current-prefix-arg nil))
@@ -1854,20 +1687,20 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 (ert-deftest total-review-forget-dired-preserves-scope ()
   "Reset marked records with one confirmation, leaving other files alone."
   (total-review-tests--sandbox
-    (let* ((a (total-review-tests--write
+    (let* ((a (total-review-tests--write-committed
                (expand-file-name "a.el" total-review-tests--sources) "a\n"))
-           (b (total-review-tests--write
+           (b (total-review-tests--write-committed
                (expand-file-name "b.el" total-review-tests--sources) "b\n"))
-           (c (total-review-tests--write
+           (c (total-review-tests--write-committed
                (expand-file-name "c.el" total-review-tests--sources) "c\n"))
-           (unseen (total-review-tests--write
+           (unseen (total-review-tests--write-committed
                     (expand-file-name "unseen.el" total-review-tests--sources) "d\n"))
            (project-key (total-review--project-key a))
            (prompts 0))
       (dolist (path (list a b c))
         (total-review--track-path path)
         (let ((state (total-review--load path)))
-          (setq state (plist-put state :flags "1"))
+          (setcdr (car (plist-get state :versions)) "1")
           (when (equal path b) (setq state (plist-put state :tracked nil)))
           (total-review--write-state path state project-key)))
       (require 'dired)
@@ -1882,27 +1715,28 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
           (should (total-review-forget-dired))))
       (should (= prompts 1))
       (should (plist-get (total-review--load a) :tracked))
-      (should (equal (plist-get (total-review--load a) :flags) "0"))
+      (should (equal (total-review-tests--stored-flags a) "0"))
       (should-not (total-review--load b))
-      (should (equal (plist-get (total-review--load c) :flags) "1"))
+      (should (equal (total-review-tests--stored-flags c) "1"))
       (should-not (total-review--load unseen))
       (dolist (path (list a b c unseen)) (should (file-regular-p path))))))
 
 (ert-deftest total-review-forget-dired-cancel-and-empty ()
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "a.el" total-review-tests--sources) "a\n"))
            (project-key (total-review--project-key path)))
       (total-review--track-path path)
       (let ((state (total-review--load path)))
-        (total-review--write-state path (plist-put state :flags "1") project-key))
+        (setcdr (car (plist-get state :versions)) "1")
+        (total-review--write-state path state project-key))
       (require 'dired)
       (with-temp-buffer
         (setq major-mode 'dired-mode)
         (cl-letf (((symbol-function 'dired-get-marked-files) (lambda (&rest _) (list path)))
                   ((symbol-function 'yes-or-no-p) (lambda (&rest _) nil)))
           (should-not (total-review-forget-dired)))
-        (should (equal (plist-get (total-review--load path) :flags) "1"))
+        (should (equal (total-review-tests--stored-flags path) "1"))
         (cl-letf (((symbol-function 'dired-get-marked-files) (lambda (&rest _) nil))
                   ((symbol-function 'yes-or-no-p) (lambda (&rest _) (ert-fail "Unexpected prompt"))))
           (should-not (total-review-forget-dired)))))))
@@ -1914,21 +1748,21 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
            (a (total-review-tests--write (expand-file-name "gone/a.el" root) "a\n"))
            (b (total-review-tests--write (expand-file-name "b.el" root) "b\n"))
            (c (total-review-tests--write (expand-file-name "c.el" root) "c\n"))
-           (outside (total-review-tests--write
-                     (expand-file-name "outside.el" total-review-tests--sources) "d\n"))
+           (outside (total-review-tests--write-committed
+                     (expand-file-name "outside-repo/outside.el" total-review-tests--sources) "d\n"))
            (default-directory root)
            (prompts 0))
       (total-review-tests--git-commit root "initial")
       (dolist (path (list a b c))
         (total-review--track-path path)
         (let* ((state (total-review--load path))
-               (version (total-review--git-version state (plist-get state :active))))
-          (setf (plist-get version :flags) "1")
+               (version (car (plist-get state :versions))))
+          (setcdr version "1")
           (when (equal path b) (setq state (plist-put state :tracked nil)))
           (total-review--write-state path state (total-review--project-key path))))
       (total-review--track-path outside)
       (let ((project-key (total-review--project-key a))
-            (global-key (total-review--project-key outside)))
+            (outside-project-key (total-review--project-key outside)))
         (delete-directory (file-name-directory a) t)
         (delete-file b)
         (delete-file outside)
@@ -1943,10 +1777,10 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
         (should (= prompts 2))
         (let ((state (total-review--load a project-key)))
           (should (plist-get state :tracked))
-          (should (equal (plist-get (car (plist-get state :versions)) :flags) "0")))
+          (should-not (plist-get state :versions)))
         (should-not (total-review--load b project-key))
-        (should (equal (plist-get (car (plist-get (total-review--load c project-key) :versions)) :flags) "1"))
-        (should (total-review--load outside global-key))))))
+        (should (equal (cdar (plist-get (total-review--load c project-key) :versions)) "1"))
+        (should (total-review--load outside outside-project-key))))))
 
 (ert-deftest total-review-confirmed-missing-path-guard ()
   (total-review-tests--sandbox
@@ -1967,17 +1801,17 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
   (total-review-tests--sandbox
     (let* ((root (total-review-tests--git-repo))
            (path (total-review-tests--write (expand-file-name "a.el" root) "a\nb\n"))
-           (outside (total-review-tests--write
-                     (expand-file-name "outside.el" total-review-tests--sources) "c\n"))
+           (outside (total-review-tests--write-committed
+                     (expand-file-name "outside-repo/outside.el" total-review-tests--sources) "c\n"))
            (other (expand-file-name "other-project/" total-review-tests--sources))
            (other-file (total-review-tests--write (expand-file-name "x.el" other) "x\n"))
            (default-directory root)
-           buffer project-key other-project-key global-key)
+           buffer project-key other-project-key outside-project-key)
       (total-review-tests--git-commit root "initial")
       (total-review-tests--git other "init" "-q")
       (total-review-tests--git-commit other "initial")
       (total-review--track-path outside)
-      (setq global-key (total-review--project-key outside))
+      (setq outside-project-key (total-review--project-key outside))
       (total-review--track-path other-file)
       (setq other-project-key (total-review--project-key other-file))
       (let ((total-review-profile "second"))
@@ -2009,7 +1843,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (let ((total-review-profile "second"))
               (should (total-review--load path project-key)))
             (should (total-review--load other-file other-project-key))
-            (should (total-review--load outside global-key))
+            (should (total-review--load outside outside-project-key))
             (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "a\nb\n")))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer (set-buffer-modified-p nil))
@@ -2050,12 +1884,12 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
       (should-error (total-review-previous) :type 'user-error))))
 
 (ert-deftest total-review-forget-profile-active-reset ()
-  "Deleting default clears all its scopes and active buffers, not other profiles."
+  "Deleting default clears all its projects and active buffers, not other profiles."
   (total-review-tests--sandbox
     (let* ((root (total-review-tests--git-repo))
            (path (total-review-tests--write (expand-file-name "a.el" root) "a\nb\n"))
-           (outside (total-review-tests--write
-                     (expand-file-name "outside.el" total-review-tests--sources) "c\n"))
+           (outside (total-review-tests--write-committed
+                     (expand-file-name "outside-repo/outside.el" total-review-tests--sources) "c\n"))
            (profile-db-file (total-review--db-file))
            (buffer nil) other-db-file)
       (total-review-tests--git-commit root "initial")
@@ -2072,7 +1906,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (goto-char (point-min))
             (total-review-mark-reviewed)
             (should (equal (total-review-tests--baseline-flags) "10"))
-            (should (total-review--load outside ""))
+            (should (total-review--load outside (total-review--project-key outside)))
             (should (total-review--load path (total-review--project-key path)))
             (goto-char (point-max))
             (insert "unsaved\n")
@@ -2090,7 +1924,6 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (should-not total-review-mode)
             (should-not total-review--wanted)
             (should-not total-review--refresh-timer)
-            (should-not total-review--git-backed-p)
             (should-not (cl-some (lambda (ov) (overlay-get ov 'total-review-overlay))
                                  (overlays-in (point-min) (point-max))))
             (should (equal (buffer-string) "a\nb\nunsaved\n"))
@@ -2114,7 +1947,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 (ert-deftest total-review-forget-profile-inactive-preserves-active-buffer ()
   "Forgetting a different profile does not change active review state."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.el" total-review-tests--sources) "a\nb\n"))
            (buffer (find-file-noselect path)) other-db-file)
       (unwind-protect
@@ -2185,10 +2018,10 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
       (should (equal (with-temp-buffer (insert-file-contents external) (buffer-string)) "keep")))))
 
 (ert-deftest total-review-sqlite-round-trip-and-lazy-creation ()
-  "Use real SQL keys, preserve snapshot text, and avoid creating data on reads."
+  "Use real SQL keys, preserve blob flags, and avoid creating data on reads."
   (total-review-tests--sandbox
     (let* ((text "line \"quote\" \u03bb\nlast")
-           (path (total-review-tests--write
+           (path (total-review-tests--write-committed
                   (expand-file-name "a'b-λ.txt" total-review-tests--sources) text))
            (path (file-truename path))
            (project-key (total-review--project-key path))
@@ -2199,12 +2032,11 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
       (total-review--track-path path)
       (should (file-regular-p db-file))
       (should (equal (total-review--db-paths project-key) (list path)))
-      (should (equal (plist-get (total-review--load path project-key) :snapshot) text))
-      ;; Escaped control characters must also survive SQLite TEXT storage.
-      (let* ((state (total-review--load path project-key))
-             (snapshot (concat text (string 0))))
-        (total-review--write-state path (plist-put state :snapshot snapshot) project-key)
-        (should (equal (plist-get (total-review--load path project-key) :snapshot) snapshot)))
+      (should (equal (total-review-tests--stored-flags path project-key) "00"))
+      (let ((state (total-review--load path project-key)))
+        (setcdr (car (plist-get state :versions)) "10")
+        (total-review--write-state path state project-key)
+        (should (equal (total-review--load path project-key) state)))
       (should (equal (total-review--db-query
                       "SELECT project, path FROM files" nil)
                      (list (list project-key path)))))))
@@ -2212,7 +2044,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 (ert-deftest total-review-sqlite-corrupt-record-reported ()
   "Malformed records must not be silently interpreted as fresh progress."
   (total-review-tests--sandbox
-    (let* ((path (total-review-tests--write
+    (let* ((path (total-review-tests--write-committed
                   (expand-file-name "sample.txt" total-review-tests--sources) "a\n"))
            (project-key (total-review--project-key path)))
       (total-review--track-path path)
@@ -2234,7 +2066,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
       (setq buffer (find-file-noselect path))
       (unwind-protect
           (with-current-buffer buffer
-            ;; The common ancestor has only line four reviewed.
+            ;; The initial blob has only line four reviewed.
             (goto-char (point-min))
             (forward-line 3)
             (total-review-mark-reviewed)
@@ -2271,7 +2103,7 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
                 (total-review-mark-reviewed)
                 (should (equal (total-review-tests--baseline-flags) "01010"))))
             ;; Current HEAD has not been synchronized. Cancellation must
-            ;; preserve even the active blob and list of saved versions.
+            ;; preserve the entire list of saved versions.
             (let ((before (total-review--load path))
                   (total-review-recover-similarity-threshold 81))
               (cl-letf (((symbol-function 'yes-or-no-p)
@@ -2291,9 +2123,9 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
             (should (equal (total-review-tests--working-flags) "-11110"))
             (let ((state (total-review--load path)))
               (should-not (plist-get state :tracked))
-              (should (equal (plist-get (total-review--git-version state first-blob) :flags)
+              (should (equal (cdr (assoc first-blob (plist-get state :versions)))
                              "10111"))
-              (should (equal (plist-get (total-review--git-version state second-blob) :flags)
+              (should (equal (cdr (assoc second-blob (plist-get state :versions)))
                              "01010"))
               ;; Repeating recovery adds nothing and does not ask again.
               (cl-letf (((symbol-function 'yes-or-no-p)
@@ -2317,10 +2149,10 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
         (total-review-tests--git-commit root "new version")
         (let* ((blob (plist-get (total-review--git-info path) :blob))
                (baseline "01000")
-               (versions (list (list :blob "unavailable" :flags "11111")
-                               (list :blob old-blob :flags "10101")))
+               (versions (list (cons "unavailable" "11111")
+                               (cons old-blob "10101")))
                (before (copy-tree versions)))
-          (should (equal (total-review--recover-flags root blob versions baseline)
+          (should (equal (total-review--recover-flags root blob versions baseline total-review-recover-similarity-threshold)
                          '("11100" 1)))
           (should (equal baseline "01000"))
           (should (equal versions before)))))))
@@ -2328,17 +2160,148 @@ A modified temp buffer visiting a file triggers a save/kill confirmation."
 (ert-deftest total-review-recover-requires-git-history ()
   (total-review-tests--sandbox
     (let* ((path (total-review-tests--write
-                  (expand-file-name "snapshot.txt" total-review-tests--sources) "one\n"))
+                  (expand-file-name "ordinary.txt" total-review-tests--sources) "one\n"))
            (buffer (find-file-noselect path)))
       (unwind-protect
           (with-current-buffer buffer
             (should-error (total-review-recover) :type 'user-error)
             (should-not (file-exists-p (total-review--db-file)))
-            (total-review-mark-reviewed)
-            (let ((before (total-review--load path)))
-              (should-error (total-review-recover) :type 'user-error)
-              (should (equal before (total-review--load path)))))
+            (should-error (total-review-mark-reviewed) :type 'user-error)
+            (should-error (total-review-track) :type 'user-error)
+            (should-error (total-review-mode 1) :type 'user-error)
+            (should-not (file-exists-p (total-review--db-file))))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(ert-deftest total-review-recover-prefix-overrides-threshold ()
+  "C-u can recover from dissimilar blobs without changing the default."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write (expand-file-name "a.txt" root) "a\nb\nc\n"))
+           (total-review-recover-similarity-threshold 80)
+           buffer)
+      (total-review-tests--git-commit root "initial")
+      (setq buffer (find-file-noselect path))
+      (unwind-protect
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (total-review-mark-reviewed)
+            (total-review-tests--write path "a\nx\ny\n")
+            (total-review-tests--git-commit root "different")
+            (revert-buffer :ignore-auto :noconfirm)
+            (goto-char (point-min))
+            (should (equal (total-review-tests--baseline-flags) "100"))
+            (total-review-mark-unreviewed)
+            (cl-letf (((symbol-function 'read-number)
+                       (lambda (&rest _) (ert-fail "Unexpected threshold prompt")))
+                      ((symbol-function 'yes-or-no-p)
+                       (lambda (&rest _) (ert-fail "Unexpected confirmation"))))
+              (let ((current-prefix-arg nil))
+                (call-interactively #'total-review-recover)))
+            (let ((current-prefix-arg '(4)) (prompts 0))
+              (cl-letf (((symbol-function 'read-number)
+                         (lambda (&rest _) (cl-incf prompts) 0))
+                        ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+                (should (call-interactively #'total-review-recover)))
+              (should (= prompts 1)))
+            (should (= total-review-recover-similarity-threshold 80))
+            (should (equal (total-review-tests--baseline-flags) "100"))
+            (should-error (total-review-recover -1) :type 'user-error)
+            (should-error (total-review-recover 101) :type 'user-error))
+        (kill-buffer buffer)))))
+
+(ert-deftest total-review-git-inherits-nearest-blob-in-history ()
+  "Returning to an old blob in Git history makes it the nearest source."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write (expand-file-name "a.txt" root) "a\nb\n"))
+           buffer)
+      (total-review-tests--git-commit root "A")
+      (setq buffer (find-file-noselect path))
+      (unwind-protect
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (total-review-mark-reviewed)
+            (dolist (text '("a\nc\n" "a\nb\n" "a\nd\n"))
+              (total-review-tests--write path text)
+              (total-review-tests--git-commit root text)
+              (revert-buffer :ignore-auto :noconfirm)
+              (goto-char (point-min))
+              (should (equal (total-review-tests--baseline-flags) "10"))
+              (when (equal text "a\nc\n")
+                (total-review-mark-unreviewed)))
+            (should (= (length (plist-get (total-review--load path) :versions)) 3)))
+        (kill-buffer buffer)))))
+
+(ert-deftest total-review-git-inheritance-follows-first-parent ()
+  "A new blob inherits from its branch, not the most recently reviewed branch."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write
+                  (expand-file-name "a[1].txt" root) "a\nb\nc\n"))
+           buffer)
+      (total-review-tests--git-commit root "common ancestor")
+      (total-review-tests--git root "switch" "-q" "-c" "left")
+      (total-review-tests--write path "a\nb\nleft\n")
+      (total-review-tests--git-commit root "left")
+      (setq buffer (find-file-noselect path))
+      (unwind-protect
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (total-review-mark-reviewed)
+            (total-review-tests--git root "switch" "-q" "-c" "right" "HEAD^")
+            (total-review-tests--write path "a\nb\nright\n")
+            (total-review-tests--git-commit root "right")
+            (revert-buffer :ignore-auto :noconfirm)
+            ;; No known ancestor on right; left's marks must not be inherited.
+            (should (equal (total-review-tests--baseline-flags) "000"))
+            (goto-char (point-min))
+            (forward-line 1)
+            (total-review-mark-reviewed)
+            (total-review-tests--git root "switch" "-q" "left")
+            (total-review-tests--write path "a\nb\nleft again\n")
+            (total-review-tests--git-commit root "left again")
+            (revert-buffer :ignore-auto :noconfirm)
+            (should (equal (total-review-tests--baseline-flags) "100"))
+            ;; Visiting a known blob must neither walk history nor rewrite state.
+            (let ((before (total-review--load path)))
+              (cl-letf (((symbol-function 'total-review--git-inheritance-source)
+                         (lambda (&rest _) (ert-fail "Known blob searched history")))
+                        ((symbol-function 'total-review--write-state)
+                         (lambda (&rest _) (ert-fail "Known blob rewrote state"))))
+                (should (equal (total-review-tests--baseline-flags) "100")))
+              (should (equal before (total-review--load path)))))
+        (kill-buffer buffer)))))
+
+(ert-deftest total-review-git-inheritance-merge-first-parent ()
+  "A merge does not inherit from a known blob solely on its second parent."
+  (total-review-tests--sandbox
+    (let* ((root (total-review-tests--git-repo))
+           (path (total-review-tests--write
+                  (expand-file-name "a.txt" root) "a\nb\nc\n")))
+      (total-review-tests--git-commit root "base")
+      (total-review-tests--git root "switch" "-q" "-c" "left")
+      (total-review-tests--write path "a\nb\nleft\n")
+      (total-review-tests--git-commit root "left")
+      (let ((left-blob (plist-get (total-review--git-info path) :blob)))
+        (total-review-tests--git root "switch" "-q" "-c" "right" "HEAD^")
+        (total-review-tests--write path "a\nb\nright\n")
+        (total-review-tests--git-commit root "right")
+        (let ((right-blob (plist-get (total-review--git-info path) :blob)))
+          (total-review-tests--git root "switch" "-q" "left")
+          ;; The ours strategy creates a merge without introducing conflicts.
+          (total-review-tests--git root "-c" "user.name=Total Review Tests"
+                                   "-c" "user.email=total-review@example.invalid"
+                                   "-c" "commit.gpgsign=false"
+                                   "merge" "-q" "-s" "ours" "--no-edit" "right")
+          (total-review-tests--write path "a\nb\nmerged\n")
+          (total-review-tests--git-commit root "after merge")
+          (let ((info (total-review--git-info path)))
+            (should-not (total-review--git-inheritance-source
+                         info (list (cons right-blob "010"))))
+            (should (equal (total-review--git-inheritance-source
+                            info (list (cons right-blob "010")
+                                       (cons left-blob "100")))
+                           (cons left-blob "100")))))))))
 
 (provide 'total-review-tests)
 ;;; total-review-tests.el ends here

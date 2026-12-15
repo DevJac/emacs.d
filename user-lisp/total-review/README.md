@@ -1,9 +1,10 @@
-# Total Review 0.5.2
+# Total Review 0.6.1
 
 Total Review is an Emacs package for tracking which lines of a
-text file you have personally reviewed. It leaves source files untouched, uses
-Emacs's diff integration to map unchanged lines across edits, and keeps review
-information in a central directory (not in Git).
+Git-committed text file you have personally reviewed. It leaves source
+files untouched, uses Emacs's diff integration to map unchanged lines
+across edits, and keeps review information in a central directory (not
+in Git).
 
 Total Review uses SQLite for storage. Each profile has one database
 file containing its project and global review records.
@@ -90,7 +91,7 @@ Both preserve tracking status.
 
 `total-review-forget-project` is a complete reset, not a bulk per-file forget.
 After confirmation, it deletes all rows for the current project in the
-active profile, including tracking, saved history and snapshots. It disables
+active profile, including tracking and saved history. It disables
 highlighting and cancels pending refreshes in affected open buffers. Source
 files and unsaved edits are untouched, as are other projects, other profiles,
 and the global database. It refuses to operate outside a project.
@@ -124,12 +125,14 @@ position but remain in the baseline and its review denominator.
 committed `HEAD` version with the *current Emacs buffer*, even with unsaved
 edits. It neither stages nor commits source files.
 
-After a new commit is detected (including one made while Emacs was closed),
-Total Review checks whether it has stored flags for that committed file
-version. If so, it restores them. Otherwise it selects the closest known
-ancestor commit as its transfer source, or the last used reviewed version
-when no known ancestor exists, then transfers review bits across unchanged
-lines using a diff. New or modified committed lines start pending.
+After a new committed blob is encountered, Total Review restores the flags
+for that exact blob if it is known. Otherwise it transfers review progress
+from the first previously reviewed blob in the file's first-parent Git
+history, using a diff. New or modified committed lines start pending. If no
+saved blob occurs in that history, all lines start pending. Git history is
+consulted only for unknown blobs with saved history; commit hashes and
+last-encountered blobs are not recorded. Merge commits follow their first
+parent, and renames are not followed.
 
 Several committed versions of a file may have separate review states in the
 same database. Switching back to a version already seen **restores its own
@@ -148,15 +151,16 @@ transfer from that missing version will conservatively start with all lines
 pending. A previously saved version of the *current* committed file can still
 restore its stored bits.
 
-**For a missing Git-backed path**, the database retains its review history.
-This avoids losing progress when switching branches, deleting or renaming
-files. Missing Git-backed paths are silently omitted from report totals and
-random navigation, without warnings. If a path reappears, its retained review
-state is used again. Select its stored path using `total-review-forget` to
-explicitly reset its review history even while missing, or use
-`total-review-forget-missing-files` for bulk cleanup. Its tracking status
-is preserved; a missing tracked Git path retains only its last baseline with
-zero review bits. There is no dedicated missing-path untrack command yet.
+**For a missing path**, the database retains its review history. This
+avoids losing progress when switching branches, deleting or renaming
+files. Missing paths and files absent from HEAD are silently omitted
+from report totals and random navigation, without warnings. If a path
+reappears, its retained review state is used again. Select its stored
+path using `total-review-forget` to explicitly reset its review
+history even while missing, or use `total-review-forget-missing-files`
+for bulk cleanup. Its tracking status is preserved; a missing tracked
+path retains its tracking record but no saved blob versions. There is
+no dedicated missing-path untrack command yet.
 
 ### Recovering review progress
 
@@ -177,10 +181,14 @@ lines can contribute reviewed marks. Advanced users can change the percentage:
 (setq total-review-recover-similarity-threshold 90)
 ```
 
-The accepted range is 0 to 100. Recovery asks for confirmation only when it
-can add review marks; declining does not save the proposed recovery. It may
-restore marks you intentionally removed in the past, which is why recovery
-is explicit rather than part of automatic Git inheritance.
+Use `C-u M-x total-review-recover` to enter a threshold for a single
+operation, leaving the configured default unchanged. The accepted
+range is 0 to 100. At 0%, every available historical blob is
+considered, but only unchanged lines matched by diff can inherit
+marks. Recovery asks for confirmation only when it can add review
+marks; declining does not save the proposed recovery. It may restore
+marks you intentionally removed in the past, which is why recovery is
+explicit rather than part of automatic Git inheritance.
 
 ### What progress percentages mean
 
@@ -206,24 +214,12 @@ Reviewed 85 / 120 lines (70.8%), 35 pending
 The report's Reviewed, Pending, and Total table columns are right-aligned.
 The widths expand as needed for larger project-wide totals.
 
-## Snapshot fallback
+## Eligibility
 
-For a file outside Git or not yet committed in the repository's `HEAD`, Total
-Review uses its original approach: it saves snapshot text and review bits together in a SQLite record, updating them when the buffer changes. Unsaved edits also participate
-in this comparison. New or changed lines become unreviewed, and unchanged
-lines inherit their bits. An empty file is still tracked.
-
-When a snapshot-backed file first appears in a Git commit, the next review
-operation transfers its existing bits to that committed baseline, switches its
-backend to Git, and replaces the old snapshot and flags in one atomic SQLite
-write. No explicit conversion command is needed.
-
-Tracked snapshot-backed files confirmed missing are still automatically forgotten when
-`total-review-report`, `total-review-random-project`, or
-`total-review-track-project` scans their database, provided the parent directory
-is accessible. Missing Git-backed files are *not* automatically forgotten.
-Untracked records are excluded from these scans, so their saved history is
-left alone.
+Files must exist in Git HEAD before they can be tracked or reviewed. Newly
+created or staged files without a committed version are not eligible. Missing
+files and files absent from HEAD retain their saved review history until
+explicitly forgotten. They are omitted from reports and random navigation.
 
 ## Appearance
 
@@ -233,18 +229,14 @@ derived from the theme's `default` background (20% lighter for dark themes,
 backgrounds, and theme changes recolor existing overlays. Changed working
 lines have no Total Review overlay after synchronization.
 
-During edits, existing overlays remain in place and follow the text. For
-Git-backed files, a one-shot timer automatically recalculates the highlighting
+During edits, existing overlays remain in place and follow the text. A
+one-shot timer automatically recalculates the highlighting
 after Emacs has been idle for 0.3 seconds. Multiple edits share a pending
 refresh; saving, manually refreshing, or otherwise redrawing the highlighting
 cancels the pending timer. Disabling the mode, changing major modes, or
 killing the buffer also cancels it. The refresh is silent on success.
 
-Overlays can be temporarily inaccurate between edits and a refresh. For
-snapshot-backed files, automatic idle refreshing is deliberately disabled:
-synchronizing a snapshot during editing could discard review marks for
-transient changes. Those files retain the existing save-based and explicit
-refresh behavior.
+Overlays can be temporarily inaccurate between edits and a refresh.
 
 To override the generated face, define `total-review-pending-face` before
 loading Total Review:
@@ -288,17 +280,27 @@ CREATE TABLE files (
 ```
 
 The project key is the canonical absolute project root (with trailing slash),
-or the empty string for files outside projects. The path is the canonical
+or the empty string for committed files not recognized as part of an Emacs project. The path is the canonical
 absolute source filename. No filename or project-root hashing is required.
-The state is a serialized Lisp plist: `:tracked` controls report inclusion,
-Git records contain version-specific flags and commit/object IDs, and snapshot
-records contain the source text and flags. SQLite writes the entire record
-atomically. Connections are opened for each operation and closed afterward;
-reading an absent profile never creates its database.
+The state is a serialized Lisp plist. For example:
+
+```elisp
+(:tracked t
+ :git-root "/home/user/project/"
+ :git-path "main.el"
+ :versions (("blob-B" . "11001")
+            ("blob-A" . "1110")))
+```
+
+`:tracked` controls report inclusion and `:versions` associates blob hashes
+with review flags. The order of versions is immaterial. The Git root
+and relative path guard against accidentally reusing data for a different
+repository or path. No source text or commit hashes are stored. SQLite writes
+the entire record atomically. Connections are opened for each operation and
+closed afterward; reading an absent profile never creates its database.
 
 Use `M-x sqlite-mode-open-file` to inspect a profile database in Emacs.
-Keep `total-review-directory` dedicated to Total Review. The database contains
-review information and, for non-Git files, copies of source text; it is not
+Keep `total-review-directory` dedicated to Total Review. The database is not
 encrypted. Project deletion removes rows logically, not as a secure erase.
 
 A single Git review record may grow as more committed versions are encountered;
@@ -309,12 +311,13 @@ there is currently no automatic pruning of historical review states.
 `total-review-track-project` uses `project-files` and respects exclusions from
 the project's backend. It skips remote, symlink, non-regular, oversized
 (above 1 MiB), or likely binary files (by extension or NUL bytes in the first
-8 KiB). It also excludes Total Review's own central database directory.
+8 KiB). It also excludes files absent from Git HEAD and Total Review's own
+central database directory.
 
 When there are exclusions, the minibuffer reports **counts only**. Filenames
 and reasons appear in `*Total Review Skipped*`, also available on demand using
 `total-review-list-skipped-project-files`. Explicit tracking from a file or
-Dired bypasses the binary/size filter.
+Dired bypasses the binary/size filter, but not the requirement to be committed.
 
 ## Limitations
 
@@ -327,7 +330,7 @@ Dired bypasses the binary/size filter.
   can create unexpected diff mappings. Test those workflows before depending
   on their review coverage.
 - Git commands and GNU diff run as subprocesses. Reports over very large
-  repositories may be slower than with the snapshot-only backend.
+  repositories may be slow.
 
 ## Tests
 

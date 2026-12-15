@@ -1,6 +1,6 @@
 ;;; total-review.el --- Total Reviews Instead of Total Rewrites -*- lexical-binding: t; -*-
 
-;; Version: 0.5.2
+;; Version: 0.6.1
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
@@ -16,9 +16,9 @@
 ;; `total-review-report' to see your progress. Reviewing a file does
 ;; not include it in reports automatically.
 ;;
-;; For files committed to Git, only committed lines can be marked as
-;; reviewed. For other files, total-review maintains its own database
-;; to keep track of which lines have been reviewed.
+;; Only files committed to Git can be reviewed. Review progress is
+;; stored per blob (a specific version of a file's contents), and only
+;; unchanged, committed lines can be marked as reviewed.
 ;;
 ;; total-review never modifies the files being reviewed.
 ;; All persistent review data is stored in `total-review-directory'.
@@ -89,7 +89,8 @@ the file, including versions from discarded commits.
 
 Similarity is calculated by dividing the number of unchanged lines
 by the line count of the larger version. Only unchanged lines can
-inherit review progress."
+inherit review progress. Use a prefix argument to override this
+percentage for one recovery operation."
   :type '(number :tag "Similarity percentage (0-100)")
   :group 'total-review)
 
@@ -116,25 +117,11 @@ without changing syntax highlighting or the text background."
 (defvar total-review-mode nil)
 (defvar global-total-review-mode nil)
 
-(defvar-local total-review--git-backed-p nil
-  "Buffer-local flag used when deciding to refresh highlights after edits.
-
-The flag is non-nil if the last check found the file in Git's current
-commit or found review data based on a Git version of the file. That
-saved data can keep the flag set even if the file is absent from the
-current commit.")
-
 (defvar-local total-review--refresh-timer nil
   "Buffer-local idle timer for a pending highlight refresh, or nil.
 
-Files compared against Git commits have their review highlights
-refreshed automatically; this variable is used to debounce that
-refreshing.
-
-Files are compared against Git commits, or, for other files, we keep
-our own snapshots to compare against. These other files refresh their
-review highlights on save, but not continuously, and so their
-refreshes don't need to be debounced.")
+Review highlights are refreshed automatically after edits; this timer
+is used to debounce that refreshing.")
 
 (defvar-local total-review--wanted nil
   "Buffer-local record of the intent to keep highlighting enabled.
@@ -162,7 +149,7 @@ the intent in `total-review--wanted'.")
 ;; for files outside projects. Both are used directly as SQLite keys.
 ;; `total-review--db-file' returns the SQLite file for a profile, e.g.
 ;; ~/.emacs.d/total-review/default.sqlite. These helpers do not create data.
-;; `total-review--load' reads the saved plist, including snapshot text if any.
+;; `total-review--load' reads the saved review plist.
 
 (defun total-review--path (&optional file)
   "Return canonical path for FILE or current file, requiring a local file."
@@ -225,30 +212,22 @@ Close the connection even on failure; no connection survives a command."
                  (list project-key))))
 
 (defun total-review--decode-state (serialized path)
-  "Read SERIALIZED state, checking its identity and review data for PATH."
+  "Read SERIALIZED review state for PATH, validating its contents."
   (let* ((read-circle nil)
          (state (read serialized))
-         (backend (plist-get state :backend)))
-    (unless (and (equal path (plist-get state :path))
-                 (plist-member state :tracked)
+         (versions (plist-get state :versions)))
+    (unless (and (plist-member state :tracked)
                  (memq (plist-get state :tracked) '(nil t))
-                 (pcase backend
-                   ('snapshot
-                    (and (stringp (plist-get state :snapshot))
-                         (stringp (plist-get state :flags))
-                         (string-match-p "\\`[01]*\\'" (plist-get state :flags))))
-                   ('git
-                    (and (stringp (plist-get state :git-root))
-                         (stringp (plist-get state :git-path))
-                         (stringp (plist-get state :active))
-                         (total-review--git-version state (plist-get state :active))
-                         (cl-every
-                          (lambda (version)
-                            (and (stringp (plist-get version :blob))
-                                 (stringp (plist-get version :commit))
-                                 (stringp (plist-get version :flags))
-                                 (string-match-p "\\`[01]*\\'" (plist-get version :flags))))
-                          (plist-get state :versions))))))
+                 (stringp (plist-get state :git-root))
+                 (stringp (plist-get state :git-path))
+                 (plist-member state :versions)
+                 (listp versions)
+                 (cl-every (lambda (version)
+                             (and (consp version)
+                                  (stringp (car version))
+                                  (stringp (cdr version))
+                                  (string-match-p "\\`[01]*\\'" (cdr version))))
+                           versions))
       (error "Invalid Total Review state for %s" path))
     state))
 
@@ -276,15 +255,6 @@ Close the connection even on failure; no connection survives a command."
      "INSERT OR REPLACE INTO files (project, path, state) VALUES (?, ?, ?)"
      (list project-key path (prin1-to-string state)) t)))
 
-(defun total-review--save-snapshot (path flags project-key tracked)
-  "Store current buffer text and FLAGS together for PATH in PROJECT-KEY."
-  (total-review--write-state
-   path (list :backend 'snapshot :path path :tracked tracked :flags flags
-              :snapshot (save-restriction
-                          (widen)
-                          (buffer-substring-no-properties (point-min) (point-max))))
-   project-key))
-
 (defun total-review--git-output (directory &rest args)
   "Return Git standard output in DIRECTORY for successful ARGS, else nil."
   (when (executable-find "git")
@@ -296,24 +266,17 @@ Close the connection even on failure; no connection survives a command."
 (defun total-review--git-info (path)
   "Return HEAD's committed file identity for PATH, or nil.
 The index and working tree are deliberately ignored."
-  ;; git rev-parse --show-toplevel finds the repository root.
-  ;; git rev-parse --verify HEAD resolves the current commit's ID.
-  ;; git rev-parse --verify HEAD:<path> resolves the object ID for the
-  ;; repository-relative path in that commit.
-  ;; git cat-file -t <object> reports its type so we can require a blob.
-  (let* ((directory (file-name-directory path))
-         (root (total-review--git-output directory "rev-parse" "--show-toplevel")))
+  (let* ((source-dir (file-name-directory path))
+         (root (total-review--git-output source-dir "rev-parse" "--show-toplevel")))
     (when root
       (let* ((root (file-name-as-directory (file-truename root)))
              (relative (file-relative-name path root))
-             (head (total-review--git-output root "rev-parse" "--verify" "HEAD"))
-             (blob (and head
-                        (not (string-prefix-p "../" relative))
+             (blob (and (not (string-prefix-p "../" relative))
                         (total-review--git-output
                          root "rev-parse" "--verify" (concat "HEAD:" relative)))))
         (when (and blob (equal (total-review--git-output root "cat-file" "-t" blob)
                                "blob"))
-          (list :root root :relative relative :head head :blob blob))))))
+          (list :root root :relative relative :blob blob))))))
 
 (defun total-review--git-blob-buffer (root blob)
   "Return a temporary buffer containing BLOB from Git repository ROOT.
@@ -322,9 +285,6 @@ Signal an error when Git cannot read the historical object."
     (condition-case err
         (progn
           (with-current-buffer buffer
-            ;; git -C <root> cat-file blob <blob> writes the stored blob
-            ;; contents to stdout. The `t' destination tells `process-file'
-            ;; to insert the output into this temporary buffer.
             (unless (eq 0 (process-file "git" nil t nil
                                         "-C" root "cat-file" "blob" blob))
               (error "Git object %s is unavailable" blob))
@@ -334,93 +294,69 @@ Signal an error when Git cannot read the historical object."
        (kill-buffer buffer)
        (signal (car err) (cdr err))))))
 
-(defun total-review--git-state (path info flags &optional tracked)
-  "Construct initial Git review state for PATH and committed INFO using FLAGS."
-  (list :backend 'git :path path :tracked tracked
-        :git-root (plist-get info :root)
-        :git-path (plist-get info :relative)
-        :active (plist-get info :blob)
-        :versions (list (list :blob (plist-get info :blob)
-                              :commit (plist-get info :head)
-                              :flags flags))))
+(defun total-review--git-state (info flags tracked)
+  "Construct review state for committed INFO using FLAGS and TRACKED status."
+  (let ((blob (plist-get info :blob)))
+    (list :tracked tracked
+          :git-root (plist-get info :root)
+          :git-path (plist-get info :relative)
+          :versions (list (cons blob flags)))))
 
-(defun total-review--git-version (state blob)
-  "Return the saved review version in STATE for BLOB, or nil."
-  (cl-find blob (plist-get state :versions)
-           :key (lambda (entry) (plist-get entry :blob)) :test #'equal))
+(defun total-review--check-git-identity (state info)
+  "Require committed INFO to match the repository and path saved in STATE."
+  (unless info
+    (user-error "Total Review requires a file committed to Git HEAD"))
+  (when (and state
+             (not (and (equal (plist-get state :git-root) (plist-get info :root))
+                       (equal (plist-get state :git-path) (plist-get info :relative)))))
+    (user-error "Git file not present at its original path in HEAD; review state kept")))
 
-(defun total-review--git-ancestor-distance (root older newer)
-  "Return commit distance from OLDER to NEWER in ROOT if ancestor, else nil."
-  ;; git -C <root> merge-base --is-ancestor <older> <newer> exits with
-  ;; status 0 if OLDER is an ancestor of NEWER.  Discard output; only
-  ;; the exit status matters.
-  (when (eq 0 (process-file "git" nil nil nil "-C" root
-                            "merge-base" "--is-ancestor" older newer))
-    ;; git rev-list --count <older>..<newer> counts commits reachable
-    ;; from NEWER but not from OLDER.
-    (let ((count (total-review--git-output
-                  root "rev-list" "--count" (concat older ".." newer))))
-      (and count (string-to-number count)))))
+(defun total-review--git-inheritance-source (info versions)
+  "Return the first known blob and its flags in INFO's first-parent history.
+Search only the original path, without following renames or other branches.
+VERSIONS is an alist of blob hashes and review flags. Return nil if none
+of those blobs occurs in this history."
+  (when versions
+    (let* ((relative (plist-get info :relative))
+           ;; Raw diffs provide blob hashes without reading every commit's tree.
+           ;; NUL separators keep filenames with unusual characters unambiguous.
+           (history (or (total-review--git-output
+                         (plist-get info :root)
+                         "--literal-pathspecs" "log" "--first-parent" "--full-history"
+                         "--diff-merges=first-parent" "--format=" "--raw" "-z"
+                         "--no-abbrev" "--no-renames" "--no-color" "--no-ext-diff"
+                         "--no-relative" "--no-follow" "--root" "HEAD" "--" relative)
+                        (error "Cannot read Git history for %s" relative))))
+      ;; Each raw record contains metadata followed by the repository-relative
+      ;; path. The fourth field is the new blob hash. Ignore deletions and
+      ;; non-file entries, and match the exact path, not its former children.
+      (cl-loop for (metadata filename) on (split-string history "\0" t) by #'cddr
+               thereis (and (equal filename relative)
+                            (string-match
+                             "\\`:[0-7]+ 100[0-7]+ [0-9a-f]+ \\([0-9a-f]+\\) [AMT]\\'"
+                             metadata)
+                            (assoc (match-string 1 metadata) versions))))))
 
-(defun total-review--git-inheritance-source (state info)
-  "Find a saved version from which to inherit review progress for INFO.
-Prefer the closest known ancestor; if none survives, use the last active
-version, conservatively re-diffing it against the new committed content."
-  (let ((versions (plist-get state :versions))
-        (root (plist-get info :root))
-        (head (plist-get info :head))
-        chosen distance)
-    (dolist (candidate-version versions)
-      (let ((n (total-review--git-ancestor-distance
-                root (plist-get candidate-version :commit) head)))
-        (when (and n (or (not distance) (< n distance)))
-          (setq chosen candidate-version distance n))))
-    (or chosen (total-review--git-version state (plist-get state :active))
-        (car versions))))
-
-(defun total-review--git-transfer (root old-blob old-flags new-blob)
-  "Transfer OLD-FLAGS from OLD-BLOB to NEW-BLOB in ROOT.
-If the historical source object has been garbage-collected, return all
-pending flags rather than incorrectly guessing reviewed lines."
-  (let ((new-buffer (total-review--git-blob-buffer root new-blob))
-        old-buffer)
+(defun total-review--git-transfer (root version committed)
+  "Transfer review flags from VERSION in ROOT to buffer COMMITTED.
+VERSION is a (BLOB . FLAGS) pair or nil. If there is no available
+source blob, return all pending flags instead."
+  (let ((old-buffer (when version
+                      (condition-case nil
+                          (total-review--git-blob-buffer root (car version))
+                        (error nil)))))
     (unwind-protect
-        (let ((new-count (with-current-buffer new-buffer
-                           (total-review--line-count))))
-          (condition-case nil
-              (setq old-buffer (total-review--git-blob-buffer root old-blob))
-            (error nil))
-          (if (not old-buffer)
-              (make-string new-count ?0)
-            (unless (= (length old-flags)
-                       (with-current-buffer old-buffer (total-review--line-count)))
-              (error "Stored Git review bits disagree with their baseline"))
-            (with-current-buffer new-buffer
-              (total-review--transfer
-               old-flags new-count (total-review--hunks old-buffer)))))
-      (when (buffer-live-p new-buffer) (kill-buffer new-buffer))
-      (when (buffer-live-p old-buffer) (kill-buffer old-buffer)))))
-
-(defun total-review--snapshot-to-git (path state info project-key)
-  "Replace snapshot STATE with Git baseline INFO, transferring review flags."
-  (let ((committed (total-review--git-blob-buffer
-                    (plist-get info :root) (plist-get info :blob)))
-        new-flags)
-    (unwind-protect
-        (with-temp-buffer
-          (insert (plist-get state :snapshot))
-          (unless (= (length (plist-get state :flags)) (total-review--line-count))
-            (error "Review snapshot and flags disagree; refusing to overwrite"))
-          (let ((snapshot-buffer (current-buffer)))
-            (with-current-buffer committed
-              (setq new-flags
-                    (total-review--transfer (plist-get state :flags)
-                                            (total-review--line-count)
-                                            (total-review--hunks snapshot-buffer))))))
-      (kill-buffer committed))
-    (let ((git-state (total-review--git-state path info new-flags (plist-get state :tracked))))
-      (total-review--write-state path git-state project-key)
-      git-state)))
+        (with-current-buffer committed
+          (let ((new-count (total-review--line-count)))
+            (if old-buffer
+                (progn
+                  (unless (= (length (cdr version))
+                             (with-current-buffer old-buffer (total-review--line-count)))
+                    (error "Stored Git review bits disagree with their baseline"))
+                  (total-review--transfer (cdr version) new-count
+                                          (total-review--hunks old-buffer)))
+              (make-string new-count ?0))))
+      (when old-buffer (kill-buffer old-buffer)))))
 
 (defun total-review--line-map (old-count new-count hunks)
   "Map unchanged lines of NEW to their OLD zero-based indices.
@@ -448,56 +384,43 @@ Changed lines have nil mappings.  OLD-COUNT and NEW-COUNT are line counts."
     mapping))
 
 (defun total-review--git-sync (path state project-key info)
-  "Reconcile Git STATE with current committed INFO and working buffer."
-  (unless (and info
-               (equal (plist-get state :git-root) (plist-get info :root))
-               (equal (plist-get state :git-path) (plist-get info :relative)))
-    (user-error "Git file not present at its original path in HEAD; review state kept"))
-  (let* ((blob (plist-get info :blob))
-         (version (total-review--git-version state blob))
-         (changed nil))
-    (unless version
-      (let* ((from (total-review--git-inheritance-source state info))
-             (flags (if from
+  "Synchronize review progress with HEAD and the current working buffer.
+Restore saved flags for a known blob, or inherit from the first known
+blob in Git's first-parent history. Map the committed flags onto unchanged
+working-buffer lines.
+Do not save new records until a file is tracked or marked as reviewed."
+  (total-review--check-git-identity state info)
+  (let* ((root (plist-get info :root))
+         (blob (plist-get info :blob))
+         (committed (total-review--git-blob-buffer root blob)))
+    (unwind-protect
+        (let* ((versions (plist-get state :versions))
+               (version (assoc blob versions))
+               (base-count (with-current-buffer committed (total-review--line-count)))
+               (flags (if version (cdr version)
                         (total-review--git-transfer
-                         (plist-get info :root) (plist-get from :blob)
-                         (plist-get from :flags) blob)
-                      (let ((committed (total-review--git-blob-buffer
-                                        (plist-get info :root) blob)))
-                        (unwind-protect
-                            (with-current-buffer committed
-                              (make-string (total-review--line-count) ?0))
-                          (kill-buffer committed))))))
-        (setq version (list :blob blob :commit (plist-get info :head)
-                            :flags flags))
-        (setq state (plist-put state :versions
-                               (cons version (plist-get state :versions))))
-        (setq changed t)))
-    (unless (equal (plist-get state :active) blob)
-      (setq state (plist-put state :active blob)
-            changed t))
-    (when changed
-      (total-review--write-state path state project-key))
-    (let ((committed (total-review--git-blob-buffer
-                      (plist-get info :root) blob)))
-      (unwind-protect
-          (let* ((flags (plist-get version :flags))
-                 (base-count (with-current-buffer committed
-                               (total-review--line-count)))
-                 (work-count (total-review--line-count))
-                 (hunks (total-review--hunks committed))
-                 (mapping (total-review--line-map base-count work-count hunks))
-                 (working (make-string work-count ?-)))
-            (unless (= base-count (length flags))
-              (error "Stored Git flags disagree with committed baseline"))
-            (dotimes (i work-count)
-              (let ((old (aref mapping i)))
-                (when old (aset working i (aref flags old)))))
-            (list :working working :baseline flags :mapping mapping))
-        (kill-buffer committed)))))
+                         root (total-review--git-inheritance-source info versions)
+                         committed)))
+               (mapping (total-review--line-map base-count (total-review--line-count)
+                                                (total-review--hunks committed)))
+               (working (make-string (length mapping) ?-)))
+          (unless (= base-count (length flags))
+            (error "Stored Git flags disagree with committed baseline"))
+          (dotimes (i (length mapping))
+            (let ((baseline-index (aref mapping i)))
+              (when baseline-index
+                (aset working i (aref flags baseline-index)))))
+          ;; Save an existing record only when we encounter a new blob.
+          (when (and state (not version))
+            (push (cons blob flags) (plist-get state :versions))
+            (total-review--write-state path state project-key))
+          (let ((result (list :blob blob :working working :baseline flags :mapping mapping)))
+            (if state result
+              (plist-put result :new-state (total-review--git-state info flags nil)))))
+      (kill-buffer committed))))
 
-(defun total-review--hunks (snapshot)
-  "Return zero-context diff hunks from SNAPSHOT to current buffer.
+(defun total-review--hunks (baseline-buffer)
+  "Return zero-context diff hunks from BASELINE-BUFFER to current buffer.
 Each hunk is (OLD-START OLD-COUNT NEW-START NEW-COUNT).  Fail closed
 if diff reports binary changes, errors, or unexpected output."
   (let ((diff-buffer (generate-new-buffer " *total-review-diff*"))
@@ -505,7 +428,7 @@ if diff reports binary changes, errors, or unexpected output."
         hunks)
     (unwind-protect
         (progn
-          (diff-no-select snapshot (current-buffer) "-U0" t diff-buffer)
+          (diff-no-select baseline-buffer (current-buffer) "-U0" t diff-buffer)
           (with-current-buffer diff-buffer
             (goto-char (point-min))
             (when (or (search-forward "Diff finished (diff error)" nil t)
@@ -513,37 +436,6 @@ if diff reports binary changes, errors, or unexpected output."
                              (re-search-forward "^Binary files .* differ" nil t)))
               (error "Diff failed or reported binary files; review data unchanged"))
             (goto-char (point-min))
-            ;; Unified diff hunk headers use @@ -OLD[,COUNT] +NEW[,COUNT] @@.
-            ;; An omitted count means 1; a count of 0 means an empty range.
-            ;;
-            ;; The meaning of the starting number depends on the count:
-            ;; - Nonzero count: the line at which the range begins.
-            ;; - Zero count: the gap immediately AFTER the specified line.
-            ;;
-            ;;   5,2  Lines 5 and 6.
-            ;;   5,1  Line 5 only.
-            ;;   5    Line 5 only (implicit count of 1).
-            ;;   5,0  The gap between lines 5 and 6.
-            ;;   0,0  The gap before line 1 (after imaginary line 0).
-            ;;
-            ;; Examples of complete hunks:
-            ;;
-            ;;   @@ -5 +5 @@
-            ;;   Replace old line 5 with new line 5.
-            ;;
-            ;;   @@ -5,0 +6,2 @@
-            ;;   Insert two lines after old line 5.
-            ;;   The inserted lines become new lines 6 and 7.
-            ;;
-            ;;   @@ -5,2 +4,0 @@
-            ;;   Delete old lines 5 and 6.
-            ;;   The resulting gap is immediately after new line 4.
-            ;;
-            ;;   @@ -0,0 +1,2 @@
-            ;;   Insert two lines at the beginning of the file.
-            ;;
-            ;;   @@ -1,2 +0,0 @@
-            ;;   Delete the first two lines of the file.
             (while (re-search-forward
                     "^@@ -\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? +\\+\\([0-9]+\\)\\(?:,\\([0-9]+\\)\\)? @@"
                     nil t)
@@ -564,91 +456,26 @@ if diff reports binary changes, errors, or unexpected output."
 (defun total-review--transfer (old-flags new-count hunks)
   "Transfer OLD-FLAGS to NEW-COUNT lines using zero-context HUNKS.
 Only unchanged lines keep their review status."
-  (let ((new-flags (make-string new-count ?0))
-        (old-processed 0)
-        (new-processed 0)
-        (old-count (length old-flags)))
-    ;; Walk the hunks in order, tracking how many lines we've
-    ;; processed in each version. The gap before each hunk contains
-    ;; unchanged lines: check that the gaps are the same length, then
-    ;; copy the flags in lockstep, even if the old and new line
-    ;; numbers differ. Next, skip the hunk's range on each side
-    ;; without copying. An empty range sits after its stated line and
-    ;; consumes no lines. Inserted or replaced lines keep their
-    ;; initial 0 (unreviewed). After the last hunk, check that the
-    ;; remaining lengths match and copy the flags for that unchanged
-    ;; tail.
-    (dolist (hunk hunks)
-      (pcase-let ((`(,old-start ,old-size ,new-start ,new-size) hunk))
-        ;; Zero-size ranges are positioned after the given line.
-        (let* ((old-before (if (zerop old-size) old-start (1- old-start)))
-               (new-before (if (zerop new-size) new-start (1- new-start)))
-               (old-gap (- old-before old-processed))
-               (new-gap (- new-before new-processed)))
-          (unless (and (>= old-gap 0) (= old-gap new-gap)
-                       (<= (+ old-before old-size) old-count)
-                       (<= (+ new-before new-size) new-count))
-            (error "Inconsistent diff hunk: %S" hunk))
-          (dotimes (j old-gap)
-            (aset new-flags (+ new-processed j)
-                  (aref old-flags (+ old-processed j))))
-          (setq old-processed (+ old-before old-size)
-                new-processed (+ new-before new-size)))))
-    (let ((old-tail (- old-count old-processed))
-          (new-tail (- new-count new-processed)))
-      (unless (and (>= old-tail 0) (= old-tail new-tail))
-        (error "Diff did not account for all source lines"))
-      (dotimes (j old-tail)
-        (aset new-flags (+ new-processed j)
-              (aref old-flags (+ old-processed j)))))
+  (let ((mapping (total-review--line-map (length old-flags) new-count hunks))
+        (new-flags (make-string new-count ?0)))
+    (dotimes (i new-count)
+      (let ((baseline-index (aref mapping i)))
+        (when baseline-index
+          (aset new-flags i (aref old-flags baseline-index)))))
     new-flags))
 
-(defun total-review--sync (&optional git-only)
-  "Reconcile the current buffer with its review baseline and return a plist.
-:working and :baseline are strings of review flags (?1 reviewed, ?0 pending).
-Changed working lines in Git files have flag ?- and cannot be reviewed.
-:mapping is a vector from working to committed line indices (nil entries
-for changed lines), or nil for snapshots where indices already match.
-:new-state, when present, is an unsaved initial Git review record.
-If GIT-ONLY is non-nil and no committed baseline is available, return nil
-without synchronizing a snapshot."
+(defun total-review--sync ()
+  "Reconcile the current buffer with its committed review baseline.
+Return :blob (the current committed blob) and :working and :baseline
+strings of flags (?1 reviewed, ?0 pending).
+Changed working lines have flag ?- and cannot be reviewed. :mapping is a
+vector of committed line indices, with nil entries for changed lines.
+:new-state, when present, is an unsaved initial review record."
   (let* ((path (total-review--path))
          (project-key (total-review--project-key path))
          (state (total-review--load path project-key))
          (info (total-review--git-info path)))
-    (setq total-review--git-backed-p
-          (or (and info t) (eq (plist-get state :backend) 'git)))
-    (when (or info (not git-only))
-      (when (and (eq (plist-get state :backend) 'snapshot) info)
-        (setq state (total-review--snapshot-to-git path state info project-key)))
-      (cond
-       ((and (not state) info)
-        (let ((new-state (total-review--initial-git-state path info nil)))
-          (plist-put (total-review--git-sync path new-state project-key info)
-                     :new-state new-state)))
-       ((eq (plist-get state :backend) 'git)
-        (total-review--git-sync path state project-key info))
-       ((not state)
-        (let ((flags (make-string (total-review--line-count) ?0)))
-          (list :working flags :baseline flags)))
-       (t
-        (let* ((old-flags (plist-get state :flags))
-               (new-count (total-review--line-count))
-               (working-buffer (current-buffer))
-               (hunks (with-temp-buffer
-                        (insert (plist-get state :snapshot))
-                        (unless (= (length old-flags) (total-review--line-count))
-                          (error "Review snapshot and flags disagree; refusing to overwrite"))
-                        (let ((snapshot-buffer (current-buffer)))
-                          (with-current-buffer working-buffer
-                            (total-review--hunks snapshot-buffer)))))
-               (flags (if hunks (total-review--transfer old-flags new-count hunks)
-                        old-flags)))
-          (unless (= (length flags) new-count)
-            (error "Review status length does not match current buffer"))
-          (when hunks
-            (total-review--save-snapshot path flags project-key (plist-get state :tracked)))
-          (list :working flags :baseline flags)))))))
+    (total-review--git-sync path state project-key info)))
 
 (defun total-review--format-progress-counts (reviewed total)
   "Format REVIEWED / TOTAL baseline progress consistently."
@@ -718,26 +545,23 @@ Do not change overlay positions or synchronize review data."
 (add-hook 'disable-theme-functions #'total-review--refresh-pending-faces)
 
 (defun total-review--idle-refresh (buffer)
-  "Silently refresh Git-backed highlighting in BUFFER after edits."
+  "Silently refresh highlighting in BUFFER after edits."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (total-review--cancel-refresh-timer)
-      (when (and total-review-mode total-review--git-backed-p
-                 buffer-file-name (file-regular-p buffer-file-name))
+      (when total-review-mode
         (condition-case err
-            (let* ((inhibit-message t)
-                   (message-log-max nil)
-                   (flags (plist-get (total-review--sync t) :working)))
-              (if flags
-                  (total-review--draw flags)
-                (total-review--clear-highlights)))
-          (error (message "Total Review idle refresh failed: %s"
+            (let ((inhibit-message t)
+                  (message-log-max nil))
+              (total-review--draw (plist-get (total-review--sync) :working)))
+          (error (total-review--clear-highlights)
+                 (message "Total Review idle refresh failed: %s"
                           (error-message-string err))))))))
 
 (defun total-review--after-edit (&rest _)
   "Schedule a highlight refresh for a file reviewed against Git.
 Keep the existing overlays until the refresh runs."
-  (when (and total-review-mode total-review--git-backed-p
+  (when (and total-review-mode buffer-file-name
              (not total-review--refresh-timer))
     (setq total-review--refresh-timer
           (run-with-idle-timer 0.3 nil #'total-review--idle-refresh
@@ -747,14 +571,15 @@ Keep the existing overlays until the refresh runs."
   "Refresh the current review buffer after saving."
   (condition-case err
       (total-review-refresh)
-    (error (message "Total Review refresh failed: %s"
+    (error (total-review--clear-highlights)
+           (message "Total Review refresh failed: %s"
                     (error-message-string err)))))
 
 ;;;###autoload
 (define-minor-mode total-review-mode
   "Highlight unreviewed source lines in this file buffer.
-Overlays follow edits and are rebuilt on save or refresh.  Git-backed
-files are also refreshed automatically after 0.3 seconds of idle time."
+Overlays follow edits and are rebuilt on save, refresh, or after
+0.3 seconds of idle time."
   :lighter " Review"
   (if total-review-mode
       (condition-case err
@@ -774,7 +599,6 @@ files are also refreshed automatically after 0.3 seconds of idle time."
     (remove-hook 'kill-buffer-hook #'total-review--cancel-refresh-timer t)
     (remove-hook 'change-major-mode-hook #'total-review--cancel-refresh-timer t)
     (total-review--cancel-refresh-timer)
-    (setq total-review--git-backed-p nil)
     (unless total-review--switching-profile
       (setq total-review--wanted nil))
     (total-review--clear-highlights)))
@@ -784,7 +608,8 @@ files are also refreshed automatically after 0.3 seconds of idle time."
   (when (and buffer-file-name
              (not (file-remote-p buffer-file-name))
              (file-regular-p buffer-file-name)
-             (total-review--load (file-truename buffer-file-name)))
+             (total-review--load (file-truename buffer-file-name))
+             (total-review--git-info (file-truename buffer-file-name)))
     (let ((total-review--automatic-mode t))
       (total-review-mode 1))))
 
@@ -803,41 +628,27 @@ files are also refreshed automatically after 0.3 seconds of idle time."
           (let ((total-review--automatic-mode t))
             (total-review-mode 1)))))))
 
-(defun total-review--initial-git-state (path info tracked)
-  "Create empty review bits for PATH at committed INFO, without writing."
+(defun total-review--initial-git-state (info tracked)
+  "Create empty review bits for committed INFO, without writing."
   (let ((committed (total-review--git-blob-buffer
                     (plist-get info :root) (plist-get info :blob))))
     (unwind-protect
         (total-review--git-state
-         path info (with-current-buffer committed
-                     (make-string (total-review--line-count) ?0)) tracked)
+         info (with-current-buffer committed
+                (make-string (total-review--line-count) ?0)) tracked)
       (kill-buffer committed))))
 
-(defun total-review--initialize (path project-key tracked)
-  "Write a fresh review state for PATH in PROJECT-KEY with TRACKED status."
-  (let ((info (total-review--git-info path)))
-    (if info
-        (total-review--write-state
-         path (total-review--initial-git-state path info tracked) project-key)
-      (let ((buffer (find-buffer-visiting path)))
-        (if buffer
-            (with-current-buffer buffer
-              (total-review--save-snapshot path (make-string (total-review--line-count) ?0)
-                                           project-key tracked))
-          (with-temp-buffer
-            (insert-file-contents path)
-            (total-review--save-snapshot path (make-string (total-review--line-count) ?0)
-                                         project-key tracked)))))))
-
 (defun total-review--track-path (file)
-  "Include local FILE in project-wide review, preserving review history."
+  "Include committed FILE in project-wide review, preserving review history."
   (let* ((path (total-review--path file))
          (project-key (total-review--project-key path))
-         (state (total-review--load path project-key)))
+         (state (total-review--load path project-key))
+         (info (total-review--git-info path)))
+    (total-review--check-git-identity state info)
     (unless (plist-get state :tracked)
-      (if state
-          (total-review--write-state path (plist-put state :tracked t) project-key)
-        (total-review--initialize path project-key t))
+      (total-review--write-state
+       path (if state (plist-put state :tracked t)
+              (total-review--initial-git-state info t)) project-key)
       (total-review--activate-file path)
       t)))
 
@@ -855,17 +666,6 @@ files are also refreshed automatically after 0.3 seconds of idle time."
   "Remove PATH's complete review record from PROJECT-KEY."
   (total-review--db-query "DELETE FROM files WHERE project = ? AND path = ?"
                           (list project-key path) t))
-
-(defun total-review--forget-state (path project-key)
-  "Discard saved state for deleted PATH and turn off its visiting highlights."
-  (total-review--delete-state path project-key)
-  (let ((buffer (find-buffer-visiting path)))
-    (when buffer
-      (with-current-buffer buffer
-        (when total-review-mode
-          (total-review-mode -1))
-        (setq total-review--wanted nil)
-        (total-review--clear-highlights)))))
 
 ;;;###autoload
 (defun total-review-untrack ()
@@ -910,32 +710,22 @@ files are also refreshed automatically after 0.3 seconds of idle time."
         (unless paths (user-error "No files selected"))
         (delete-dups paths)))))
 
-(defun total-review--reset-stored-state (path state project-key)
-  "Reset tracked STATE for PATH without requiring the source to exist."
-  (if (eq (plist-get state :backend) 'git)
-      (let ((version (total-review--git-version state (plist-get state :active))))
-        (setq version (plist-put version :flags
-                                 (make-string (length (plist-get version :flags)) ?0)))
-        (setq state (plist-put state :versions (list version))))
-    (setq state (plist-put state :flags
-                           (make-string (length (plist-get state :flags)) ?0))))
-  (total-review--write-state path state project-key))
-
 (defun total-review--forget-path (path state project-key)
   "Reset review history for PATH, preserving its tracking status."
-  (let* ((exists (file-regular-p path))
-         (git (eq (plist-get state :backend) 'git))
-         (info (and exists git (total-review--git-info path)))
-         (available (and exists (or (not git) info)))
+  (let* ((info (and (file-regular-p path) (total-review--git-info path)))
+         (available (and info
+                         (equal (plist-get state :git-root) (plist-get info :root))
+                         (equal (plist-get state :git-path) (plist-get info :relative))))
          (buffer (find-buffer-visiting path)))
     (cond
      ((not (plist-get state :tracked))
       (total-review--delete-state path project-key))
      (available
-      (total-review--initialize path project-key t))
+      (total-review--write-state path (total-review--initial-git-state info t) project-key))
      (t
-      ;; Missing tracked paths remain tracked, but all marks are forgotten.
-      (total-review--reset-stored-state path state project-key)))
+      ;; Missing tracked paths remain tracked, but all history is forgotten.
+      (setf (plist-get state :versions) nil)
+      (total-review--write-state path state project-key)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (total-review--cancel-refresh-timer)
@@ -1061,14 +851,13 @@ inaccessible directory."
     (with-current-buffer buffer
       (when total-review-mode (total-review-mode -1))
       (total-review--cancel-refresh-timer)
-      (setq total-review--wanted nil
-            total-review--git-backed-p nil)
+      (setq total-review--wanted nil)
       (total-review--clear-highlights))))
 
 ;;;###autoload
 (defun total-review-forget-project ()
   "Delete all data for the current project in the active profile.
-Discard tracking, review history and snapshots after confirmation.
+Discard tracking and review history after confirmation.
 Disable review highlighting and cancel refreshes in affected buffers."
   (interactive)
   (let ((project-key (total-review--project-key)))
@@ -1088,20 +877,20 @@ Disable review highlighting and cancel refreshes in affected buffers."
 
 ;;;###autoload
 (defun total-review-track-dired ()
-  "Track Dired's marked regular files, or the file at point.
-Explicitly selected files bypass the automatic project-file filter."
+  "Track Dired's marked committed files, or the file at point.
+Explicitly selected files bypass the automatic binary/size filter."
   (interactive)
   (require 'dired)
   (unless (derived-mode-p 'dired-mode)
     (user-error "This command must be run in Dired"))
   (let ((files (dired-get-marked-files)) (added 0) (skipped 0))
     (dolist (file files)
-      (if (and (file-regular-p file) (not (file-remote-p file)))
+      (if (and (file-regular-p file) (not (file-remote-p file))
+               (total-review--git-info (file-truename file)))
           (when (total-review--track-path file)
             (cl-incf added))
         (cl-incf skipped)))
-    (message "Total Review: added %d file(s); %d non-regular/remote skipped"
-             added skipped)))
+    (message "Total Review: added %d file(s); %d ineligible skipped" added skipped)))
 
 ;;;###autoload
 (defun total-review-untrack-dired ()
@@ -1159,6 +948,7 @@ Preserve review history and never modify the source files or other profiles."
               (goto-char (point-min))
               (search-forward (string 0) nil t))
             "NUL byte in first 8 KiB")
+           ((not (total-review--git-info (file-truename file))) "not committed to Git HEAD")
            (t nil)))))
     (error (format "cannot inspect file: %s" (error-message-string err)))))
 
@@ -1210,9 +1000,6 @@ Show the skipped file names and reasons in a separate buffer."
   (let* ((project (or (project-current nil)
                       (user-error "Not in a recognized Emacs project")))
          (root (project-root project))
-         (forgotten (plist-get
-                     (total-review--enumerate (total-review--project-key root))
-                     :forgotten))
          (selection (total-review--project-selection project))
          (eligible (car selection))
          (excluded (cdr selection))
@@ -1227,14 +1014,10 @@ Show the skipped file names and reasons in a separate buffer."
         (if (total-review--track-path file)
             (cl-incf added)
           (cl-incf existing)))
-      (message "Total Review: %d added, %d already tracked, %d excluded%s"
-               added existing skipped
-               (if (zerop forgotten) ""
-                 (format ", %d deleted forgotten" forgotten))))
+      (message "Total Review: %d added, %d already tracked, %d excluded"
+               added existing skipped))
     (unless eligible
-      (message "Total Review: no eligible files (%d excluded)%s" skipped
-               (if (zerop forgotten) ""
-                 (format "; %d deleted forgotten" forgotten))))
+      (message "Total Review: no eligible files (%d excluded)" skipped))
     (when excluded
       (total-review--show-skipped-project-files root excluded))))
 
@@ -1279,25 +1062,17 @@ If the selection has no reviewable lines, do nothing silently."
          (reviewable 0))
     (when range
       (cl-loop for i from (car range) to (cdr range)
-               for old = (if mapping (aref mapping i) i)
-               when old
+               for baseline-index = (aref mapping i)
+               when baseline-index
                do (progn
-                    (aset baseline old value)
+                    (aset baseline baseline-index value)
                     (aset working i value)
                     (cl-incf reviewable))))
     (when (and (> reviewable 0) (or state (= value ?1)))
-      (let ((target (or state (plist-get result :new-state))))
-        (cond
-         ((eq (plist-get target :backend) 'git)
-          (let* ((blob (plist-get target :active))
-                 (version (total-review--git-version target blob)))
-            (unless version (error "Active Git review version missing"))
-            (setf (plist-get version :flags) baseline)
-            (total-review--write-state path target project-key)))
-         (state
-          (total-review--write-state path (plist-put state :flags baseline) project-key))
-         (t
-          (total-review--save-snapshot path baseline project-key nil))))
+      (let* ((target (or state (plist-get result :new-state)))
+             (version (assoc (plist-get result :blob) (plist-get target :versions))))
+        (setcdr version baseline)
+        (total-review--write-state path target project-key))
       (unless state (total-review--activate-file path)))
     (total-review--draw working)
     (when (> reviewable 0)
@@ -1321,11 +1096,12 @@ Deactivate the region after successful completion."
   (total-review--set-lines ?0)
   (deactivate-mark))
 
-(defun total-review--recover-flags (root blob versions baseline)
+(defun total-review--recover-flags (root blob versions baseline threshold)
   "Combine BASELINE with reviewed lines from similar VERSIONS of BLOB.
 Read the historical blobs from Git repository ROOT. Return a list of the
 combined flags and the number of similar historical versions. Missing
-historical blobs are skipped. BASELINE and VERSIONS are not modified."
+historical blobs are skipped. BASELINE and VERSIONS are not modified.
+THRESHOLD is the minimum similarity percentage."
   (let ((committed (total-review--git-blob-buffer root blob))
         (recovered (copy-sequence baseline))
         (similar-versions 0))
@@ -1335,12 +1111,12 @@ historical blobs are skipped. BASELINE and VERSIONS are not modified."
             (unless (= (length baseline) new-count)
               (error "Stored Git review bits disagree with their baseline"))
             (dolist (version versions)
-              (unless (equal blob (plist-get version :blob))
+              (unless (equal blob (car version))
                 (let ((old-buffer
                        (condition-case nil
-                           (total-review--git-blob-buffer root (plist-get version :blob))
+                           (total-review--git-blob-buffer root (car version))
                          (error nil)))
-                      (old-flags (plist-get version :flags)))
+                      (old-flags (cdr version)))
                   (when old-buffer
                     (unwind-protect
                         (let ((old-count (with-current-buffer old-buffer
@@ -1353,8 +1129,7 @@ historical blobs are skipped. BASELINE and VERSIONS are not modified."
                                  (unchanged (cl-count-if #'identity mapping)))
                             ;; Compare percentages without rounding or dividing by zero.
                             (when (>= (* 100 unchanged)
-                                      (* total-review-recover-similarity-threshold
-                                         (max old-count new-count)))
+                                      (* threshold (max old-count new-count)))
                               (cl-incf similar-versions)
                               (dotimes (i new-count)
                                 (let ((old-index (aref mapping i)))
@@ -1365,16 +1140,17 @@ historical blobs are skipped. BASELINE and VERSIONS are not modified."
     (list recovered similar-versions)))
 
 ;;;###autoload
-(defun total-review-recover ()
-  "Recover reviewed lines from similar historical Git versions of this file.
-Combine reviewed flags from unchanged lines, without removing any existing
-review marks. Only the current committed version in the active profile is
-updated. This can restore marks that were intentionally removed in the past.
-Use `total-review-recover-similarity-threshold' to control which historical
-versions qualify. Confirm before writing any recovered progress."
-  (interactive)
-  (unless (and (numberp total-review-recover-similarity-threshold)
-               (<= 0 total-review-recover-similarity-threshold 100))
+(cl-defun total-review-recover (&optional (threshold total-review-recover-similarity-threshold))
+  "Recover reviewed lines from similar historical Git blobs of this file.
+Combine reviewed flags from unchanged lines without removing existing marks.
+Only the current committed blob in the active profile is updated. This can
+restore intentionally removed marks. With a prefix argument, prompt for
+THRESHOLD (0-100) instead of using `total-review-recover-similarity-threshold'."
+  (interactive (list (if current-prefix-arg
+                         (read-number "Required similarity (0-100): "
+                                      total-review-recover-similarity-threshold)
+                       total-review-recover-similarity-threshold)))
+  (unless (and (numberp threshold) (<= 0 threshold 100))
     (user-error "Total Review recovery similarity must be between 0 and 100"))
   (let* ((path (total-review--path))
          (project-key (total-review--project-key path))
@@ -1383,19 +1159,19 @@ versions qualify. Confirm before writing any recovered progress."
          (info (total-review--git-info path))
          (root (plist-get info :root))
          (blob (plist-get info :blob)))
-    (unless (and info (eq (plist-get state :backend) 'git)
-                 (equal root (plist-get state :git-root))
-                 (equal (plist-get info :relative) (plist-get state :git-path)))
-      (user-error "Total Review recovery requires saved Git review history for this file in HEAD"))
-    (let* ((version (total-review--git-version state blob))
-           ;; If HEAD has not been seen yet, calculate its ordinary inherited
-           ;; flags without saving them. Cancelling recovery leaves the database alone.
-           (baseline (if version
-                         (plist-get version :flags)
-                       (let ((source (total-review--git-inheritance-source state info)))
-                         (total-review--git-transfer
-                          root (plist-get source :blob) (plist-get source :flags) blob))))
-           (result (total-review--recover-flags root blob (plist-get state :versions) baseline))
+    (total-review--check-git-identity state info)
+    (unless state
+      (user-error "Total Review recovery requires saved review history for this file"))
+    (let* ((versions (plist-get state :versions))
+           (version (assoc blob versions))
+           ;; Calculate the ordinary inherited baseline without saving it.
+           (baseline (if version (cdr version)
+                       (let ((committed (total-review--git-blob-buffer root blob)))
+                         (unwind-protect
+                             (total-review--git-transfer
+                              root (total-review--git-inheritance-source info versions) committed)
+                           (kill-buffer committed)))))
+           (result (total-review--recover-flags root blob versions baseline threshold))
            (recovered (car result))
            (similar-versions (cadr result))
            (added (- (cl-count ?1 recovered) (cl-count ?1 baseline))))
@@ -1404,18 +1180,14 @@ versions qualify. Confirm before writing any recovered progress."
         (when (yes-or-no-p
                (format "Recover %d reviewed line(s) from %d similar historical version(s)? "
                        added similar-versions))
-          ;; A pending idle refresh or another command could have changed the
-          ;; database while confirmation was being entered.
+          ;; A pending idle refresh could have changed the database during confirmation.
           (unless (and (equal db-file (total-review--db-file))
                        (equal project-key (total-review--project-key path))
                        (equal info (total-review--git-info path))
                        (equal state (total-review--load path project-key)))
             (user-error "Total Review state changed during recovery; please retry"))
-          (if version
-              (setf (plist-get version :flags) recovered)
-            (push (list :blob blob :commit (plist-get info :head) :flags recovered)
-                  (plist-get state :versions)))
-          (setf (plist-get state :active) blob)
+          (if version (setcdr version recovered)
+            (push (cons blob recovered) (plist-get state :versions)))
           (total-review--write-state path state project-key)
           (total-review-refresh)
           (message "Total Review: recovered %d line(s). %s"
@@ -1486,26 +1258,18 @@ versions qualify. Confirm before writing any recovered progress."
              (total-review--format-progress (plist-get result :baseline)))))
 
 (defun total-review--enumerate (project-key)
-  "List tracked files in PROJECT-KEY; forget deleted tracked snapshot files.
-Return :paths, :errors and :forgotten.  Missing Git-backed paths are
-silently omitted, retaining their review states across branch switches.
-Untracked records are not considered.  An inaccessible parent directory
-is not evidence that a snapshot-backed file was deleted."
-  (let (paths errors (forgotten 0))
+  "List tracked, currently committed files in PROJECT-KEY.
+Return :paths and :errors. Missing files and paths absent from HEAD are
+omitted, retaining their review history across branch switches."
+  (let (paths errors)
     (dolist (path (total-review--db-paths project-key))
       (condition-case err
           (let ((state (total-review--load path project-key)))
-            (cond
-             ((not (plist-get state :tracked)) nil)
-             ((file-exists-p path) (push path paths))
-             ((eq (plist-get state :backend) 'git) nil)
-             ((file-accessible-directory-p (file-name-directory path))
-              (total-review--forget-state path project-key)
-              (cl-incf forgotten))
-             (t (push (format "%s: parent directory inaccessible; review data preserved" path)
-                      errors))))
+            (when (and (plist-get state :tracked) (file-regular-p path)
+                       (total-review--git-info path))
+              (push path paths)))
         (error (push (format "%s: %s" path (error-message-string err)) errors))))
-    (list :paths (nreverse paths) :errors (nreverse errors) :forgotten forgotten)))
+    (list :paths (nreverse paths) :errors (nreverse errors))))
 
 (defun total-review--sync-path (path)
   "Return the review summary for PATH, considering visiting buffers.
@@ -1524,7 +1288,7 @@ The returned baseline flags are independent of uncommitted edits."
           (total-review--sync))))))
 
 (defun total-review--collect (project-key)
-  "Collect progress using committed or snapshot baselines in PROJECT-KEY.
+  "Collect progress using committed baselines in PROJECT-KEY.
 The review denominator is the full baseline, including committed lines
 that are no longer visible in the working buffer.  :navigable counts
 pending lines currently present and unchanged in the working buffer."
@@ -1543,9 +1307,7 @@ pending lines currently present and unchanged in the working buffer."
                  (r (cl-count ?1 baseline))
                  (visible (cl-count ?0 working))
                  (new (cl-count ?- working))
-                 (old-hidden (if mapping
-                                 (- n (cl-count-if #'identity mapping))
-                               0)))
+                 (old-hidden (- n (cl-count-if #'identity mapping))))
             (push (list path r (- n r) n visible new old-hidden) entries)
             (cl-incf reviewed r)
             (cl-incf total n)
@@ -1556,7 +1318,6 @@ pending lines currently present and unchanged in the working buffer."
                      errors))))
     (list :entries (sort entries (lambda (a b) (string-lessp (car a) (car b))))
           :errors (nreverse errors)
-          :forgotten (plist-get enumeration :forgotten)
           :reviewed reviewed :total total :pending (- total reviewed)
           :navigable navigable :working-changed changed :baseline-hidden hidden)))
 
@@ -1606,8 +1367,7 @@ Every navigable pending line has an equal chance of selection."
 ;;;###autoload
 (defun total-review-report ()
   "Show a report for the current project or global fallback database.
-Progress counts committed baselines for Git files and the current
-snapshot for other files, even when visiting buffers have unsaved edits."
+Progress counts committed baselines even when visiting buffers have unsaved edits."
   (interactive)
   (let* ((project-key (total-review--project-key))
          (stats (total-review--collect project-key))
@@ -1640,9 +1400,6 @@ snapshot for other files, even when visiting buffers have unsaved edits."
                           (or (plist-get stats :working-changed) 0)
                           (or (plist-get stats :baseline-hidden) 0))))
         (insert "\n")
-        (when (> (or (plist-get stats :forgotten) 0) 0)
-          (insert (format "Forgot %d deleted tracked file(s).\n\n"
-                          (plist-get stats :forgotten))))
         (when errors
           (insert (format "WARNING: %d file(s) could not be processed; totals exclude them.\n\n"
                           (length errors)))
@@ -1682,6 +1439,7 @@ snapshot for other files, even when visiting buffers have unsaved edits."
           (when total-review-mode (total-review-mode -1))
           (when (and (not (file-remote-p buffer-file-name))
                      (file-regular-p buffer-file-name)
+                     (total-review--git-info (file-truename buffer-file-name))
                      (or total-review--wanted
                          (and global-total-review-mode
                               (total-review--load (file-truename buffer-file-name)))))
