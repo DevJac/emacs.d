@@ -1,0 +1,108 @@
+;; -*- lexical-binding: t; -*-
+
+(require 'ert)
+(require 'total-review)
+
+(ert-deftest total-review-test-empty-buffer ()
+  (with-temp-buffer
+    (should (= (total-review--line-count) 0))))
+
+(ert-deftest total-review-test-one-line-no-newline ()
+  (with-temp-buffer
+    (insert " ")
+    (should (= (total-review--line-count) 1))))
+
+(ert-deftest total-review-test-one-line-with-newline ()
+  (with-temp-buffer
+    (insert " \n")
+    (should (= (total-review--line-count) 1))))
+
+(ert-deftest total-review-test-multiple-lines ()
+  (with-temp-buffer
+    (insert "line 1\nline 2\n")
+    (should (= (total-review--line-count) 2)))
+  (with-temp-buffer
+    (insert "line 1\nline 2")
+    (should (= (total-review--line-count) 2)))
+  (with-temp-buffer
+    (insert "line 1\nline2\n\n")
+    (should (= (total-review--line-count) 3))))
+
+(ert-deftest total-review-test-two-empty-lines ()
+  (with-temp-buffer
+    (insert "\n\n")
+    (should (= (total-review--line-count) 2))))
+
+(ert-deftest total-review-test-point-not-moved ()
+  (with-temp-buffer
+    (insert "line 1\nline2\n\n")
+    (let ((point-before (point)))
+      (should (= (total-review--line-count) 3))
+      (should (= (point) point-before)))
+    (goto-char 3)
+    (should (= (total-review--line-count) 3))
+    (should (= (point) 3))))
+
+(ert-deftest total-review-test-format-progress ()
+  (should (equal (total-review--format-progress "01")
+                 "Reviewed 1 / 2 lines (50.0%), 1 pending")))
+
+(ert-deftest total-review-test-zero-flags ()
+  (should (equal (total-review--format-progress "")
+                 "Reviewed 0 / 0 lines (100.0%), 0 pending")))
+
+(ert-deftest total-review-test-reviewed-flag-count ()
+  (should (= (total-review--reviewed-count "0101") 2)))
+
+(ert-deftest total-review-test-ensure-flags ()
+  (with-temp-buffer
+    (insert "line1\nline2\nline 3")
+    (total-review--ensure-flags)
+    (should (equal total-review--flags "000"))))
+
+(ert-deftest total-review-test-mark-reviewed-in-empty-buffer ()
+  (with-temp-buffer
+    (total-review-mark-reviewed)
+    (should (equal total-review--flags ""))))
+
+(ert-deftest total-review-test-current-line-index ()
+  (with-temp-buffer
+    (insert "line 1\nline 2")
+    (goto-char (point-min))
+    (should (= (total-review--current-line-index) 0))
+    (goto-char 10)
+    (should (= (total-review--current-line-index) 1))
+    (goto-char (point-max))
+    (should (= (total-review--current-line-index) 1))))
+
+(ert-deftest total-review-point-after-last-newline ()
+  (with-temp-buffer
+    (insert "line 1\nline 2\n")
+    (goto-char (point-max))
+    (total-review-mark-reviewed)
+    (should (equal total-review--flags "01"))))
+
+(ert-deftest total-review-3-line-mark-reviewed-happy-path ()
+  (with-temp-buffer
+    (insert "line1\nline2\nline3\n")
+    (total-review--ensure-flags)
+    (goto-char (point-min))
+    (should (equal total-review--flags "000"))
+    (total-review-mark-reviewed)
+    (should (equal total-review--flags "100"))
+    (goto-char 16)
+    (total-review-mark-reviewed)
+    (should (equal total-review--flags "101"))
+    (total-review-mark-reviewed)
+    (should (equal total-review--flags "101"))
+    (total-review-mark-unreviewed)
+    (should (equal total-review--flags "100"))
+    (with-temp-buffer
+      (insert "line1\nline2\nline3\n")
+      (total-review--ensure-flags)
+      (should (equal total-review--flags "000")))
+    (goto-char (point-max))
+    (total-review-mark-reviewed)
+    (should (equal total-review--flags "101"))))
+
+(provide 'total-review-tests)
