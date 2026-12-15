@@ -57,7 +57,7 @@
 (ert-deftest total-review-test-ensure-flags ()
   (with-temp-buffer
     (insert "line1\nline2\nline 3")
-    (total-review--ensure-flags)
+    (total-review--initialize-flags)
     (should (equal total-review--flags "000"))))
 
 (ert-deftest total-review-test-mark-reviewed-in-empty-buffer ()
@@ -85,7 +85,7 @@
 (ert-deftest total-review-3-line-mark-reviewed-happy-path ()
   (with-temp-buffer
     (insert "line1\nline2\nline3\n")
-    (total-review--ensure-flags)
+    (total-review--initialize-flags)
     (goto-char (point-min))
     (should (equal total-review--flags "000"))
     (total-review-mark-reviewed)
@@ -99,10 +99,34 @@
     (should (equal total-review--flags "100"))
     (with-temp-buffer
       (insert "line1\nline2\nline3\n")
-      (total-review--ensure-flags)
+      (total-review--initialize-flags)
       (should (equal total-review--flags "000")))
     (goto-char (point-max))
     (total-review-mark-reviewed)
     (should (equal total-review--flags "101"))))
+
+(ert-deftest total-review-test-creating-and-removing-overlays ()
+  (with-temp-buffer
+    (insert "line1\nline2\nline3")
+    (total-review--initialize-flags)
+    (setq total-review--flags "010")
+    (goto-char (point-min))
+    (should (= (length (overlays-at (point))) 0))
+    (total-review--create-overlays)
+    (should (= (length (overlays-at (point))) 1))
+    (forward-line)
+    (should (= (length (overlays-at (point))) 0))
+    (forward-line)
+    (should (= (length (overlays-at (point))) 1))
+    (total-review--clear-overlays)
+    (goto-char (point-min))
+    (should (= (length (overlays-at (point))) 0))
+    (forward-line)
+    (should (= (length (overlays-at (point))) 0))
+    (forward-line)
+    (should (= (length (overlays-at (point))) 0))
+    (total-review--create-overlays)
+    (total-review--create-overlays)
+    (should (= (length (overlays-at (point))) 1))))
 
 (provide 'total-review-tests)

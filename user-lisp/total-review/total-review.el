@@ -10,7 +10,7 @@
 (defvar-local total-review--flags nil
   "Tracks which lines in the local buffer have been reviewed.")
 
-(defun total-review--ensure-flags ()
+(defun total-review--initialize-flags ()
   "Initialize the local buffer's flags if they are not already initialized.
 
 The `total-review--flags' variable is used to track which lines have
@@ -51,24 +51,41 @@ been reviewed."
               (* 100 (/ (float reviewed) total))
               (- total reviewed)))))
 
+(defun total-review--create-overlays ()
+  "Create the overlays that highlight lines needing review."
+  (total-review--initialize-flags)
+  (total-review--clear-overlays)
+  (save-excursion
+    (goto-char (point-min))
+    (dotimes (line-idx (total-review--line-count))
+      (when (= (aref total-review--flags line-idx) ?0)
+        (let ((ov (make-overlay (line-beginning-position) (line-end-position) nil t nil)))
+          (overlay-put ov 'face '(:underline t))
+          (overlay-put ov 'total-review t)))
+      (forward-line))))
+
+(defun total-review--clear-overlays ()
+  "Clear the total-review related overlays."
+  (remove-overlays (point-min) (point-max) 'total-review t))
+
 (defun total-review-mark-reviewed ()
   "Mark the current line as reviewed."
   (interactive)
-  (total-review--ensure-flags)
+  (total-review--initialize-flags)
   (unless (zerop (total-review--line-count))
     (aset total-review--flags (total-review--current-line-index) ?1)))
 
 (defun total-review-mark-unreviewed ()
   "Mark the current line as unreviewed."
   (interactive)
-  (total-review--ensure-flags)
+  (total-review--initialize-flags)
   (unless (zerop (total-review--line-count))
     (aset total-review--flags (total-review--current-line-index) ?0)))
 
 (defun total-review-progress ()
   "Display review progress."
   (interactive)
-  (total-review--ensure-flags)
+  (total-review--initialize-flags)
   (message (total-review--format-progress total-review--flags)))
 
 (provide 'total-review)
