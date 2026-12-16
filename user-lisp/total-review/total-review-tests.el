@@ -203,5 +203,60 @@
      (should (equal (total-review--db-load db "a" "b" "c")
                     "101")))))
 
+(defun total-review-test--with-git-repo (function)
+  (let* ((temp-dir (file-truename (make-temp-file "temp-git-project-" t)))
+         (default-directory (file-name-as-directory temp-dir)))
+    (unwind-protect
+        (progn
+          (should (zerop (call-process "git" nil nil nil "init")))
+          (with-temp-file "hello.txt"
+            (insert "hello"))
+          (should (zerop  (call-process "git" nil nil nil "add" ".")))
+          (should (zerop (call-process "git" nil nil nil "commit" "-m" ".")))
+          (funcall function temp-dir))
+      (delete-directory temp-dir t))))
+
+(ert-deftest total-review-test-git-output ()
+  (total-review-test--with-git-repo
+   (lambda (temp-dir)
+     (should (equal
+              temp-dir
+              (total-review--git-output "rev-parse" "--show-toplevel")))
+     (should (equal
+              nil
+              (total-review--git-output "invalid-git-command-osiduofsodiu"))))))
+
+(ert-deftest total-review-test-git-attributes ()
+  (total-review-test--with-git-repo
+   (lambda (temp-dir)
+     (let ((buf (find-file-noselect "hello.txt")))
+       (unwind-protect
+           (with-current-buffer buf
+             (should (equal (buffer-string) "hello"))
+             (should (equal
+                      temp-dir
+                      (total-review--git-root)))
+             (should (equal
+                      "hello.txt"
+                      (total-review--git-relative-path)))
+             (should (stringp (total-review--git-blob))))
+         (kill-buffer buf))))))
+
+(ert-deftest total-review-test-git-attribute-error-cases ()
+  (let* ((temp-file (make-temp-file "total-review-testing-"))
+         (buf (find-file-noselect temp-file)))
+    (unwind-protect
+        (with-current-buffer buf
+          (should (equal
+                   nil
+                   (total-review--git-root)))
+          (should (equal
+                   nil
+                   (total-review--git-relative-path)))
+          (should (equal
+                   nil
+                   (total-review--git-blob))))
+      (kill-buffer buf)
+      (delete-file temp-file))))
 
 (provide 'total-review-tests)

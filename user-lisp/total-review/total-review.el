@@ -60,6 +60,41 @@ The database is initialized before FUNCTION receives it."
           (funcall function db))
       (sqlite-close db))))
 
+(defun total-review--git-output (&rest args)
+  "Run a git command and return its output as a string.
+
+If the git command has a non-zero exit-code, return nil."
+  (with-temp-buffer
+    (let ((exit-code (apply #'call-process "git" nil t nil args)))
+      (when (equal exit-code 0)
+        (string-trim (buffer-string))))))
+
+(defun total-review--git-root ()
+  "Return the root of the git project for the current buffer as a string.
+
+Returns nil if the current buffer is not part of a git project."
+  (let ((root (total-review--git-output "rev-parse" "--show-toplevel")))
+    (when root
+      (file-truename root))))
+
+(defun total-review--git-relative-path ()
+  "Return the relative path to the current buffer from the git root.
+
+See: `total-review--git-root'.
+
+Return nil if the current buffer is not part of a git project."
+  (let ((git-root (total-review--git-root)))
+    (when git-root
+      (file-relative-name (file-truename buffer-file-name) git-root))))
+
+(defun total-review--git-blob ()
+  "Return the git blob id of the currently committed version of the current buffer.
+
+Return nil if the current buffer is not part of a git project."
+  (let ((relative-file (total-review--git-relative-path)))
+    (when relative-file
+      (total-review--git-output "rev-parse" (concat "HEAD:" relative-file)))))
+
 (defun total-review--initialize-flags ()
   "Initialize the local buffer's flags if they are not already initialized.
 
