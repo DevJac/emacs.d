@@ -42,14 +42,7 @@ been reviewed."
   "Return the number of reviewed FLAGS.
 
 FLAGS are stored in buffer-local `total-review--flags'."
-
   (cl-count ?1 flags))
-
-(defun total-review--unreviewed-count (flags)
-  "Return the number of unreviewed FLAGS.
-
-FLAGS are stored in buffer-local `total-review--flags'."
-  (cl-count ?0 flags))
 
 (defun total-review--format-progress (flags)
   "Return a human readable progress string based on FLAGS.
