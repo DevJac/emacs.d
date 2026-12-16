@@ -178,4 +178,30 @@
     (total-review-mark-reviewed)
     (should (= (length (overlays-at (point))) 0))))
 
+(ert-deftest total-review-test-database-happy-path-insert-retrieve ()
+  (total-review--call-with-db
+   nil
+   (lambda (db)
+     (total-review--db-save db "a" "b" "c" "101")
+     (should (equal (total-review--db-load db "a" "b" "c")
+                    "101"))
+     (should (equal (total-review--db-load db "a" "b" "x")
+                    nil))
+     (total-review--db-save db "a" "b" "x" "1100")
+     (should (equal (total-review--db-load db "a" "b" "x")
+                    "1100"))
+     (total-review--db-save db "a" "b" "x" "0111")
+     (should (equal (total-review--db-load db "a" "b" "x")
+                    "0111"))
+     (should (equal (total-review--db-load db "a" "b" "c")
+                    "101"))
+     (total-review--db-save db "b" "b" "x" "")
+     (should (equal (total-review--db-load db "b" "b" "x")
+                    ""))
+     (should (equal (total-review--db-load db "a" "b" "x")
+                    "0111"))
+     (should (equal (total-review--db-load db "a" "b" "c")
+                    "101")))))
+
+
 (provide 'total-review-tests)

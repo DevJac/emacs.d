@@ -6,6 +6,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'sqlite)
 
 (define-minor-mode total-review-mode
   "Track and highlight lines needing review."
@@ -14,8 +15,50 @@
       (total-review--create-overlays)
     (total-review--clear-overlays)))
 
+(defcustom total-review-database-location (locate-user-emacs-file "total-review.sqlite")
+  "The location of the SQLite database that stores which lines have
+  been reviewed.")
+
 (defvar-local total-review--flags nil
   "Tracks which lines in the local buffer have been reviewed.")
+
+(defun total-review--db-initialize (db)
+  "Ensure the database DB has an appropriate table."
+  (sqlite-execute db "CREATE TABLE IF NOT EXISTS trflags (
+    project_root TEXT NOT NULL,
+    project_file TEXT NOT NULL,
+    blob         TEXT NOT NULL,
+    flags        TEXT NOT NULL,
+    PRIMARY KEY (project_root, project_file, blob)
+    );"))
+
+(defun total-review--db-save (db root file blob flags)
+  "Persist ROOT FILE BLOB and FLAGS to the database."
+  (sqlite-execute db "INSERT INTO trflags
+    (project_root, project_file, blob, flags)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT (project_root, project_file, blob)
+    DO UPDATE SET flags = excluded.flags"
+                  (list root file blob flags)))
+
+(defun total-review--db-load (db root file blob)
+  "Load the flags for ROOT FILE BLOB."
+  (caar (sqlite-select db "SELECT flags FROM trflags
+    WHERE project_root = ? AND project_file = ? AND blob = ?"
+                       (list root file blob))))
+
+(defun total-review--call-with-db (filename function)
+  "Call FUNCTION with the database at FILENAME.
+
+If FILENAME is nil, then it will be an in-memory database.
+
+The database is initialized before FUNCTION receives it."
+  (let ((db (sqlite-open filename)))
+    (unwind-protect
+        (progn
+          (total-review--db-initialize db)
+          (funcall function db))
+      (sqlite-close db))))
 
 (defun total-review--initialize-flags ()
   "Initialize the local buffer's flags if they are not already initialized.
