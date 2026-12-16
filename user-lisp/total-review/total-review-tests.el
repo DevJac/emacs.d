@@ -129,4 +129,13 @@
     (total-review--create-overlays)
     (should (= (length (overlays-at (point))) 1))))
 
+(ert-deftest total-review-test-toggle-mode ()
+  (with-temp-buffer
+    (insert "line1\nline2\nline3")
+    (total-review-mode 1)
+    (goto-char (point-min))
+    (should (= (length (overlays-at (point))) 1))
+    (total-review-mode -1)
+    (should (= (length (overlays-at (point))) 0))))
+
 (provide 'total-review-tests)

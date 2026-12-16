@@ -7,6 +7,13 @@
 
 (require 'cl-lib)
 
+(define-minor-mode total-review-mode
+  "Track and highlight lines needing review."
+  :lighter " TRev"
+  (if total-review-mode
+      (total-review--create-overlays)
+    (total-review--clear-overlays)))
+
 (defvar-local total-review--flags nil
   "Tracks which lines in the local buffer have been reviewed.")
 
@@ -32,15 +39,22 @@ been reviewed."
   (make-string (total-review--line-count) ?0))
 
 (defun total-review--reviewed-count (flags)
-  "Return the number of reviewed flags."
+  "Return the number of reviewed FLAGS.
+
+FLAGS are stored in buffer-local `total-review--flags'."
+
   (cl-count ?1 flags))
 
 (defun total-review--unreviewed-count (flags)
-  "Return the number of unreviewed flags."
+  "Return the number of unreviewed FLAGS.
+
+FLAGS are stored in buffer-local `total-review--flags'."
   (cl-count ?0 flags))
 
 (defun total-review--format-progress (flags)
-  "Return a human readable progress string."
+  "Return a human readable progress string based on FLAGS.
+
+FLAGS are stored in buffer-local total-review--flags'."
   (let ((reviewed (total-review--reviewed-count flags))
         (total (length flags)))
     (if (= 0 total)
