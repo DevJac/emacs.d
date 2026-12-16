@@ -59,7 +59,9 @@ FLAGS are stored in buffer-local total-review--flags'."
               (- total reviewed)))))
 
 (defun total-review--create-overlays ()
-  "Create the overlays that highlight lines needing review."
+  "Create to highlight unreviewed lines.
+
+Unreviewed lines are determined based on `total-review--flags'."
   (total-review--initialize-flags)
   (total-review--clear-overlays)
   (save-excursion
@@ -72,7 +74,7 @@ FLAGS are stored in buffer-local total-review--flags'."
       (forward-line))))
 
 (defun total-review--clear-overlays ()
-  "Clear the total-review related overlays."
+  "Clear the total-review related overlays and highlights."
   (remove-overlays (point-min) (point-max) 'total-review t))
 
 (defun total-review-mark-reviewed ()
@@ -80,14 +82,16 @@ FLAGS are stored in buffer-local total-review--flags'."
   (interactive)
   (total-review--initialize-flags)
   (unless (zerop (total-review--line-count))
-    (aset total-review--flags (total-review--current-line-index) ?1)))
+    (aset total-review--flags (total-review--current-line-index) ?1))
+  (when total-review-mode (total-review--create-overlays)))
 
 (defun total-review-mark-unreviewed ()
   "Mark the current line as unreviewed."
   (interactive)
   (total-review--initialize-flags)
   (unless (zerop (total-review--line-count))
-    (aset total-review--flags (total-review--current-line-index) ?0)))
+    (aset total-review--flags (total-review--current-line-index) ?0))
+  (when total-review-mode (total-review--create-overlays)))
 
 (defun total-review-progress ()
   "Display review progress."
