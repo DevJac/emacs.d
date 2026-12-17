@@ -42,7 +42,7 @@
                   (list root file blob flags)))
 
 (defun total-review--db-load (db root file blob)
-  "Load the flags for ROOT FILE BLOB."
+  "Load and return the flags for ROOT FILE BLOB."
   (caar (sqlite-select db "SELECT flags FROM trflags
     WHERE project_root = ? AND project_file = ? AND blob = ?"
                        (list root file blob))))
@@ -59,6 +59,24 @@ The database is initialized before FUNCTION receives it."
           (total-review--db-initialize db)
           (funcall function db))
       (sqlite-close db))))
+
+(defun total-review--save-flags (flags)
+  "Save `total-review--flags' to database."
+  (cl-destructuring-bind (root file blob) (total-review--git-attributes)
+    (when (and root file blob)
+      (total-review--call-with-db
+       total-review-database-location
+       (lambda (db)
+         (total-review--db-save db root file blob flags))))))
+
+(defun total-review--load-flags ()
+  "Load and return `total-review--flags' from database."
+  (cl-destructuring-bind (root file blob) (total-review--git-attributes)
+    (when (and root file blob)
+      (total-review--call-with-db
+       total-review-database-location
+       (lambda (db)
+         (total-review--db-load db root file blob))))))
 
 (defun total-review--git-output (&rest args)
   "Run a git command and return its output as a string.
@@ -84,7 +102,7 @@ See: `total-review--git-root'.
 
 Return nil if the current buffer is not part of a git project."
   (let ((git-root (total-review--git-root)))
-    (when git-root
+    (when (and buffer-file-name git-root)
       (file-relative-name (file-truename buffer-file-name) git-root))))
 
 (defun total-review--git-blob ()
@@ -95,13 +113,22 @@ Return nil if the current buffer is not part of a git project."
     (when relative-file
       (total-review--git-output "rev-parse" (concat "HEAD:" relative-file)))))
 
+(defun total-review--git-attributes ()
+  "Return git project root, relative file path, and blob for current buffer.
+
+Some of these values may be nil for files not in a git project."
+  (list (total-review--git-root)
+        (total-review--git-relative-path)
+        (total-review--git-blob)))
+
 (defun total-review--initialize-flags ()
   "Initialize the local buffer's flags if they are not already initialized.
 
 The `total-review--flags' variable is used to track which lines have
 been reviewed."
   (unless total-review--flags
-    (setq-local total-review--flags (total-review--make-flags))))
+    (let ((flags (total-review--load-flags)))
+      (setq-local total-review--flags (if flags flags (total-review--make-flags))))))
 
 (defun total-review--line-count ()
   "Return line count of current buffer."
@@ -161,6 +188,7 @@ Unreviewed lines are determined based on `total-review--flags'."
   (total-review--initialize-flags)
   (unless (zerop (total-review--line-count))
     (aset total-review--flags (total-review--current-line-index) ?1))
+  (total-review--save-flags total-review--flags)
   (when total-review-mode (total-review--create-overlays)))
 
 (defun total-review-mark-unreviewed ()
@@ -169,6 +197,7 @@ Unreviewed lines are determined based on `total-review--flags'."
   (total-review--initialize-flags)
   (unless (zerop (total-review--line-count))
     (aset total-review--flags (total-review--current-line-index) ?0))
+  (total-review--save-flags total-review--flags)
   (when total-review-mode (total-review--create-overlays)))
 
 (defun total-review-progress ()

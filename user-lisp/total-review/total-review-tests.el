@@ -259,4 +259,19 @@
       (kill-buffer buf)
       (delete-file temp-file))))
 
+(ert-deftest total-review-test-save-load-flags ()
+  (total-review-test--with-git-repo
+   (lambda (temp-dir)
+     (let ((buf (find-file-noselect "hello.txt"))
+           (total-review-database-location (file-name-concat temp-dir "test.sqlite")))
+       (unwind-protect
+           (with-current-buffer buf
+             (should (equal (buffer-string) "hello"))
+             (total-review--initialize-flags)
+             (total-review--save-flags total-review--flags)
+             (should (equal (total-review--load-flags) "0"))
+             (total-review-mark-reviewed)
+             (should (equal (total-review--load-flags) "1")))
+         (kill-buffer buf))))))
+
 (provide 'total-review-tests)
