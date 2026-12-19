@@ -15,7 +15,8 @@
       (total-review--create-overlays)
     (total-review--clear-overlays)))
 
-(defcustom total-review-database-location (locate-user-emacs-file "total-review.sqlite")
+(defcustom total-review-database-location
+  (file-name-concat user-emacs-directory "total-review/" "total-review.sqlite")
   "The location of the SQLite database that stores which lines have
   been reviewed.")
 
