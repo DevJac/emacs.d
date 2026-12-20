@@ -1,277 +1,414 @@
-;; -*- lexical-binding: t; -*-
+;;; total-review-tests.el --- Tests for Total Review 0.7 -*- lexical-binding: t; -*-
 
+;;; Code:
 (require 'ert)
+(require 'dired)
 (require 'total-review)
 
-(ert-deftest total-review-test-empty-buffer ()
-  (with-temp-buffer
-    (should (= (total-review--line-count) 0))))
+(ert-deftest total-review-lines ()
+  (dolist (case '(("" 0) ("x" 1) ("x\n" 1) ("\n\n" 2)
+                  ("a\nb" 2) ("a\nb\n\n" 3)))
+    (with-temp-buffer
+      (insert (car case))
+      (let ((pos (point)))
+        (should (= (total-review--line-count) (cadr case)))
+        (should (= pos (point)))
+        (unless (zerop (cadr case))
+          (should (= (total-review--current-line-index) (1- (cadr case)))))))))
 
-(ert-deftest total-review-test-one-line-no-newline ()
-  (with-temp-buffer
-    (insert " ")
-    (should (= (total-review--line-count) 1))))
-
-(ert-deftest total-review-test-one-line-with-newline ()
-  (with-temp-buffer
-    (insert " \n")
-    (should (= (total-review--line-count) 1))))
-
-(ert-deftest total-review-test-multiple-lines ()
-  (with-temp-buffer
-    (insert "line 1\nline 2\n")
-    (should (= (total-review--line-count) 2)))
-  (with-temp-buffer
-    (insert "line 1\nline 2")
-    (should (= (total-review--line-count) 2)))
-  (with-temp-buffer
-    (insert "line 1\nline2\n\n")
-    (should (= (total-review--line-count) 3))))
-
-(ert-deftest total-review-test-two-empty-lines ()
-  (with-temp-buffer
-    (insert "\n\n")
-    (should (= (total-review--line-count) 2))))
-
-(ert-deftest total-review-test-point-not-moved ()
-  (with-temp-buffer
-    (insert "line 1\nline2\n\n")
-    (let ((point-before (point)))
-      (should (= (total-review--line-count) 3))
-      (should (= (point) point-before)))
-    (goto-char 3)
-    (should (= (total-review--line-count) 3))
-    (should (= (point) 3))))
-
-(ert-deftest total-review-test-format-progress ()
-  (should (equal (total-review--format-progress "01")
-                 "Reviewed 1 / 2 lines (50.0%), 1 pending")))
-
-(ert-deftest total-review-test-zero-flags ()
+(ert-deftest total-review-progress-format ()
   (should (equal (total-review--format-progress "")
-                 "Reviewed 0 / 0 lines (100.0%), 0 pending")))
+                 "Reviewed 0 / 0 lines (100.0%), 0 pending"))
+  (should (equal (total-review--format-progress "010")
+                 "Reviewed 1 / 3 lines (33.3%), 2 pending")))
 
-(ert-deftest total-review-test-reviewed-flag-count ()
-  (should (= (total-review--reviewed-count "0101") 2)))
-
-(ert-deftest total-review-test-ensure-flags ()
-  (with-temp-buffer
-    (insert "line1\nline2\nline 3")
-    (total-review--initialize-flags)
-    (should (equal total-review--flags "000"))))
-
-(ert-deftest total-review-test-mark-reviewed-in-empty-buffer ()
-  (with-temp-buffer
-    (total-review-mark-reviewed)
-    (should (equal total-review--flags ""))))
-
-(ert-deftest total-review-test-current-line-index ()
-  (with-temp-buffer
-    (insert "line 1\nline 2")
-    (goto-char (point-min))
-    (should (= (total-review--current-line-index) 0))
-    (goto-char 10)
-    (should (= (total-review--current-line-index) 1))
-    (goto-char (point-max))
-    (should (= (total-review--current-line-index) 1))))
-
-(ert-deftest total-review-point-after-last-newline ()
-  (with-temp-buffer
-    (insert "line 1\nline 2\n")
-    (goto-char (point-max))
-    (total-review-mark-reviewed)
-    (should (equal total-review--flags "01"))))
-
-(ert-deftest total-review-3-line-mark-reviewed-happy-path ()
-  (with-temp-buffer
-    (insert "line1\nline2\nline3\n")
-    (total-review--initialize-flags)
-    (goto-char (point-min))
-    (should (equal total-review--flags "000"))
-    (total-review-mark-reviewed)
-    (should (equal total-review--flags "100"))
-    (goto-char 16)
-    (total-review-mark-reviewed)
-    (should (equal total-review--flags "101"))
-    (total-review-mark-reviewed)
-    (should (equal total-review--flags "101"))
-    (total-review-mark-unreviewed)
-    (should (equal total-review--flags "100"))
-    (with-temp-buffer
-      (insert "line1\nline2\nline3\n")
-      (total-review--initialize-flags)
-      (should (equal total-review--flags "000")))
-    (goto-char (point-max))
-    (total-review-mark-reviewed)
-    (should (equal total-review--flags "101"))))
-
-(ert-deftest total-review-test-creating-and-removing-overlays ()
-  (with-temp-buffer
-    (insert "line1\nline2\nline3")
-    (total-review--initialize-flags)
-    (setq total-review--flags "010")
-    (goto-char (point-min))
-    (should (= (length (overlays-at (point))) 0))
-    (total-review--create-overlays)
-    (should (= (length (overlays-at (point))) 1))
-    (forward-line)
-    (should (= (length (overlays-at (point))) 0))
-    (forward-line)
-    (should (= (length (overlays-at (point))) 1))
-    (total-review--clear-overlays)
-    (goto-char (point-min))
-    (should (= (length (overlays-at (point))) 0))
-    (forward-line)
-    (should (= (length (overlays-at (point))) 0))
-    (forward-line)
-    (should (= (length (overlays-at (point))) 0))
-    (total-review--create-overlays)
-    (total-review--create-overlays)
-    (should (= (length (overlays-at (point))) 1))))
-
-(ert-deftest total-review-test-toggle-mode ()
-  (with-temp-buffer
-    (insert "line1\nline2\nline3")
-    (with-temp-buffer
-      (insert "line1\nline2\nline3")
-      (total-review-mode 1)
-      (goto-char (point-min))
-      (should (= (length (overlays-at (point))) 1))
-      (forward-line)
-      (should (= (length (overlays-at (point))) 1))
-      (total-review-mark-reviewed)
-      (should (= (length (overlays-at (point))) 0))
-      (goto-char (point-min))
-      (total-review-mode -1)
-      (should (= (length (overlays-at (point))) 0))
-      (forward-line)
-      (should (= (length (overlays-at (point))) 0))
-      (goto-char (point-min))
-      (total-review-mode 1)
-      (should (= (length (overlays-at (point))) 1))
-      (forward-line)
-      (should (= (length (overlays-at (point))) 0)))
-    (goto-char (point-min))
-    (should (= (length (overlays-at (point))) 0))
-    (forward-line)
-    (should (= (length (overlays-at (point))) 0))))
-
-(ert-deftest total-review-test-marking-lines-no-overlay-when-disabled ()
-  (with-temp-buffer
-    (insert "line1")
-    (goto-char (point-min))
-    (should (= (length (overlays-at (point))) 0))
-    (total-review-mark-unreviewed)
-    (should (= (length (overlays-at (point))) 0))
-    (total-review-mark-reviewed)
-    (should (= (length (overlays-at (point))) 0))
-    (total-review-mode 1)
-    (should (= (length (overlays-at (point))) 0))
-    (total-review-mark-unreviewed)
-    (should (= (length (overlays-at (point))) 1))
-    (total-review-mark-reviewed)
-    (should (= (length (overlays-at (point))) 0))
-    (total-review-mode -1)
-    (should (= (length (overlays-at (point))) 0))
-    (total-review-mark-unreviewed)
-    (should (= (length (overlays-at (point))) 0))
-    (total-review-mark-reviewed)
-    (should (= (length (overlays-at (point))) 0))))
-
-(ert-deftest total-review-test-database-happy-path-insert-retrieve ()
+(ert-deftest total-review-storage ()
   (total-review--call-with-db
    nil
    (lambda (db)
-     (total-review--db-save db "a" "b" "c" "101")
-     (should (equal (total-review--db-load db "a" "b" "c")
-                    "101"))
-     (should (equal (total-review--db-load db "a" "b" "x")
-                    nil))
-     (total-review--db-save db "a" "b" "x" "1100")
-     (should (equal (total-review--db-load db "a" "b" "x")
-                    "1100"))
-     (total-review--db-save db "a" "b" "x" "0111")
-     (should (equal (total-review--db-load db "a" "b" "x")
-                    "0111"))
-     (should (equal (total-review--db-load db "a" "b" "c")
-                    "101"))
-     (total-review--db-save db "b" "b" "x" "")
-     (should (equal (total-review--db-load db "b" "b" "x")
-                    ""))
-     (should (equal (total-review--db-load db "a" "b" "x")
-                    "0111"))
-     (should (equal (total-review--db-load db "a" "b" "c")
-                    "101")))))
+     (should-not (total-review--db-load db "r" "f" "b"))
+     (total-review--db-save db "r" "f" "b" "101")
+     (total-review--db-save db "r" "f" "c" "")
+     (total-review--db-save db "r" "f" "b" "010")
+     (should (equal "010" (total-review--db-load db "r" "f" "b")))
+     (should (equal "" (total-review--db-load db "r" "f" "c")))
+     (should-not (total-review--db-load db "x" "f" "b"))
+     (should-not (total-review--db-load db "r" "g" "b"))
+     (should-error (total-review--db-save db "r" "f" "b" "-")))))
 
-(defun total-review-test--with-git-repo (function)
-  (let* ((temp-dir (file-truename (make-temp-file "temp-git-project-" t)))
-         (default-directory (file-name-as-directory temp-dir)))
-    (unwind-protect
-        (progn
-          (should (zerop (call-process "git" nil nil nil "init")))
-          (with-temp-file "hello.txt"
-            (insert "hello"))
-          (should (zerop  (call-process "git" nil nil nil "add" ".")))
-          (should (zerop (call-process "git" nil nil nil "commit" "-m" ".")))
-          (funcall function temp-dir))
-      (delete-directory temp-dir t))))
+(defun total-review-test--diff (a b)
+  (with-temp-buffer
+    (insert a)
+    (let ((old (current-buffer)))
+      (with-temp-buffer
+        (insert b)
+        (total-review--changed-hunks old (current-buffer))))))
 
-(ert-deftest total-review-test-git-output ()
-  (total-review-test--with-git-repo
-   (lambda (temp-dir)
-     (should (equal
-              temp-dir
-              (total-review--git-output "rev-parse" "--show-toplevel")))
-     (should (equal
-              nil
-              (total-review--git-output "invalid-git-command-osiduofsodiu"))))))
+(ert-deftest total-review-diff-coordinates ()
+  (dolist (case '(("" "" nil) ("a\n" "a\n" nil)
+                  ("" "x\ny" ((0 0 0 2)))
+                  ("x\ny" "" ((0 2 0 0)))
+                  ("a\nb\n" "a\nx\nb\n" ((1 0 1 1)))
+                  ("a\nb\n" "a\n" ((1 1 1 0)))
+                  ("a\nb" "a\nb\n" ((1 1 1 1)))
+                  ("a\nb\nc\n" "A\nb\nC\n" ((0 1 0 1) (2 1 2 1)))))
+    (should (equal (total-review-test--diff (car case) (cadr case)) (nth 2 case)))))
 
-(ert-deftest total-review-test-git-attributes ()
-  (total-review-test--with-git-repo
-   (lambda (temp-dir)
-     (let ((buf (find-file-noselect "hello.txt")))
-       (unwind-protect
-           (with-current-buffer buf
-             (should (equal (buffer-string) "hello"))
-             (should (equal
-                      temp-dir
-                      (total-review--git-root)))
-             (should (equal
-                      "hello.txt"
-                      (total-review--git-relative-path)))
-             (should (stringp (total-review--git-blob))))
-         (kill-buffer buf))))))
+(ert-deftest total-review-map-and-transfer ()
+  (let ((hunks '((0 0 0 1) (2 1 3 0) (4 1 4 1))))
+    (should (equal (total-review--line-map 5 5 hunks) [nil 0 1 3 nil]))
+    (should (equal (total-review--transfer "10111" 5 hunks) "01010")))
+  (should-error (total-review--line-map 2 4 nil)))
 
-(ert-deftest total-review-test-git-attribute-error-cases ()
-  (let* ((temp-file (make-temp-file "total-review-testing-"))
-         (buf (find-file-noselect temp-file)))
-    (unwind-protect
-        (with-current-buffer buf
-          (should (equal
-                   nil
-                   (total-review--git-root)))
-          (should (equal
-                   nil
-                   (total-review--git-relative-path)))
-          (should (equal
-                   nil
-                   (total-review--git-blob))))
-      (kill-buffer buf)
-      (delete-file temp-file))))
+(ert-deftest total-review-pending-face-custom-override ()
+  "A user-defined face takes precedence over computed colors."
+  (cl-letf (((symbol-function 'facep)
+             (lambda (name) (eq name 'total-review-pending-face))))
+    (should (eq (total-review--pending-face)
+                'total-review-pending-face))))
 
-(ert-deftest total-review-test-save-load-flags ()
-  (total-review-test--with-git-repo
-   (lambda (temp-dir)
-     (let ((buf (find-file-noselect "hello.txt"))
-           (total-review-database-location (file-name-concat temp-dir "test.sqlite")))
-       (unwind-protect
-           (with-current-buffer buf
-             (should (equal (buffer-string) "hello"))
-             (total-review--initialize-flags)
-             (total-review--save-flags total-review--flags)
-             (should (equal (total-review--load-flags) "0"))
-             (total-review-mark-reviewed)
-             (should (equal (total-review--load-flags) "1")))
-         (kill-buffer buf))))))
+(ert-deftest total-review-pending-face-dark-theme ()
+  "Dark backgrounds are lightened for the pending underline."
+  (cl-letf (((symbol-function 'facep) (lambda (&rest _) nil))
+            ((symbol-function 'face-background)
+             (lambda (&rest _) "#202020"))
+            ((symbol-function 'color-name-to-rgb)
+             (lambda (&rest _) '(0.125 0.125 0.125)))
+            ((symbol-function 'color-lighten-name)
+             (lambda (name percent)
+               (should (equal name "#202020"))
+               (should (= percent 20))
+               "#444444")))
+    (should (equal (total-review--pending-face)
+                   '(:underline "#444444")))))
+
+(ert-deftest total-review-pending-face-light-theme ()
+  "Light backgrounds are darkened for the pending underline."
+  (cl-letf (((symbol-function 'facep) (lambda (&rest _) nil))
+            ((symbol-function 'face-background)
+             (lambda (&rest _) "#eeeeee"))
+            ((symbol-function 'color-name-to-rgb)
+             (lambda (&rest _) '(0.93 0.93 0.93)))
+            ((symbol-function 'color-darken-name)
+             (lambda (name percent)
+               (should (equal name "#eeeeee"))
+               (should (= percent 20))
+               "#cccccc")))
+    (should (equal (total-review--pending-face)
+                   '(:underline "#cccccc")))))
+
+(ert-deftest total-review-pending-face-no-color ()
+  "Unknown backgrounds fall back to a foreground-colored underline."
+  (cl-letf (((symbol-function 'facep) (lambda (&rest _) nil))
+            ((symbol-function 'face-background) (lambda (&rest _) nil)))
+    (should (equal (total-review--pending-face)
+                   '(:underline t)))))
+
+;;; Git fixtures
+;; Everything including SQLite files lives in a fresh temporary tree.
+;; Do not use the user's identity, signing preferences or Git hooks.
+
+(defun total-review-test--git (&rest args)
+  (or (apply #'total-review--git-output args)
+      (error "Fixture Git command failed %S" args)))
+
+(defun total-review-test--commit (text)
+  (with-temp-file "a file.txt" (insert text))
+  (total-review-test--git "add" "--" "a file.txt")
+  (total-review-test--git "commit" "-qm" "Fixture"))
+
+(defmacro total-review-test--repo (text &rest body)
+  (declare (indent 1))
+  `(let* ((base (file-truename (make-temp-file "total-review-test-" t)))
+          (default-directory (file-name-as-directory (expand-file-name "repo" base)))
+          (total-review-directory (expand-file-name "profiles" base))
+          (total-review-profile "test")
+          (global-total-review-mode nil)
+          (process-environment (copy-sequence process-environment))
+          (enable-local-variables nil)
+          (find-file-hook nil)
+          (vc-handled-backends nil)
+          (transient-mark-mode t))
+     (unwind-protect
+         (save-window-excursion
+           (make-directory default-directory)
+           (dolist (key (mapcar (lambda (s) (car (split-string s "=")))
+                                process-environment))
+             (when (string-prefix-p "GIT_" key) (setenv key nil)))
+           (setenv "GIT_CONFIG_GLOBAL" "/dev/null")
+           (setenv "GIT_CONFIG_NOSYSTEM" "1")
+           (total-review-test--git "init" "-q" "-b" "main")
+           (total-review-test--git "config" "user.name" "Test")
+           (total-review-test--git "config" "user.email" "test@example.invalid")
+           (total-review-test--commit ,text)
+           (with-current-buffer (find-file-noselect "a file.txt")
+             ,@body))
+       (dolist (buf (buffer-list))
+         (with-current-buffer buf
+           (when (and buffer-file-name
+                      (string-prefix-p (file-name-as-directory base) buffer-file-name))
+             (set-buffer-modified-p nil)
+             (kill-buffer buf))))
+       (delete-directory base t))))
+
+(defun total-review-test--flags (&optional working)
+  (plist-get (total-review--sync) (if working :working :baseline)))
+
+(ert-deftest total-review-explicit-tracking ()
+  (total-review-test--repo "a\n"
+                           (should-error (total-review-mark-reviewed) :type 'user-error)
+                           (should-error (total-review-mark-unreviewed) :type 'user-error)
+                           (should-error (total-review-mode 1) :type 'user-error)
+                           (total-review--turn-on)
+                           (should-not total-review-mode)
+                           (with-temp-file "other.txt" (insert "other"))
+                           (with-current-buffer (find-file-noselect "other.txt")
+                             (should-error (total-review-track) :type 'user-error))
+                           (should-not (file-exists-p (total-review--db-file)))))
+
+(ert-deftest total-review-empty-file ()
+  (total-review-test--repo ""
+                           (total-review-track)
+                           (total-review-mark-reviewed)
+                           (should (equal "" (total-review-test--flags)))
+                           (insert "new")
+                           (should (equal "-" (total-review-test--flags t)))))
+
+(ert-deftest total-review-live-region ()
+  (total-review-test--repo "one\n\ntwo\nthree\n"
+                           (total-review-track)
+                           (goto-char (point-min))
+                           (total-review-mode 1)
+                           (forward-line)
+                           (should (overlay-get (car (overlays-at (point))) 'before-string))
+                           (should-not (buffer-modified-p))
+                           (forward-line)
+                           (insert "NEW\n")
+                           (should (timerp total-review--refresh-timer))
+                           (total-review-mark-reviewed)
+                           (should-not total-review--refresh-timer)
+                           (should (equal "00-10" (total-review-test--flags t)))
+                           (forward-line -1)
+                           (should-not (overlays-at (point)))
+                           (total-review-mark-reviewed)
+                           (should (equal "0010" (total-review-test--flags)))
+                           (goto-char (point-min))
+                           (push-mark (line-beginning-position 5) nil t)
+                           (total-review-mark-reviewed)
+                           (should (equal "1110" (total-review-test--flags)))
+                           (should-not mark-active)
+                           (total-review-mark-unreviewed)
+                           (should (equal "0110" (total-review-test--flags)))
+                           (insert "x")
+                           (total-review-mode -1)
+                           (should-not total-review--refresh-timer)
+                           (should-not (overlays-in (point-min) (point-max)))))
+
+(ert-deftest total-review-branch-and-parent ()
+  (total-review-test--repo "alpha\nbeta\n"
+                           (total-review-track)
+                           (goto-char (point-min))
+                           (total-review-mark-reviewed)
+                           (total-review-test--git "switch" "-qc" "side")
+                           (total-review-test--commit "new\nalpha\nbeta\n")
+                           (revert-buffer t t)
+                           (should (equal "010" (total-review-test--flags)))
+                           (goto-char (point-min))
+                           (forward-line)
+                           (total-review-mark-unreviewed)
+                           (total-review-test--commit "new\nalpha\nbeta\nlast\n")
+                           (should (equal "0000" (total-review-test--flags)))
+                           (total-review-test--git "switch" "-q" "main")
+                           (should (equal "10" (total-review-test--flags)))))
+
+(ert-deftest total-review-manual-recovery ()
+  (total-review-test--repo "a\nb\nc\nd\ne\n"
+                           (total-review-track)
+                           (goto-char (point-min))
+                           (total-review-mark-reviewed)
+                           (total-review-test--commit "a\nb\nc\nd\nintermediate\n")
+                           (revert-buffer t t)
+                           (total-review-test--commit "a\nb\nc\nd\nend\n")
+                           (revert-buffer t t)
+                           (should (equal "00000" (total-review-test--flags)))
+                           (goto-char (point-min))
+                           (forward-line)
+                           (total-review-mark-reviewed)
+                           (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+                             (total-review-recover 81)
+                             (should (equal "01000" (total-review-test--flags)))
+                             (total-review-recover)
+                             (should (equal "11000" (total-review-test--flags))))))
+
+(ert-deftest total-review-report-and-navigation ()
+  (total-review-test--repo "a\nb\nc\n"
+                           (total-review-track)
+                           (goto-char (point-min))
+                           (total-review-mark-reviewed)
+                           (forward-line)
+                           (insert "changed ")
+                           (let ((stats (total-review--collect (total-review--project-key))))
+                             (should-not (plist-get stats :errors))
+                             (should (= 3 (plist-get stats :total)))
+                             (should (= 2 (plist-get stats :pending)))
+                             (should (= 1 (plist-get stats :navigable))))
+                           (dolist (fn '(total-review-next total-review-previous total-review-random))
+                             (goto-char (point-min))
+                             (funcall fn)
+                             (should (= 3 (line-number-at-pos))))))
+
+(ert-deftest total-review-profile-and-reset ()
+  (total-review-test--repo "x"
+                           (total-review-track)
+                           (total-review-mark-reviewed)
+                           (let ((total-review-profile "other"))
+                             (should-error (total-review-mode 1) :type 'user-error)
+                             (total-review-track)
+                             (should (equal "0" (total-review-test--flags))))
+                           (cl-letf (((symbol-function 'yes-or-no-p) #'ignore))
+                             (total-review-untrack))
+                           (should (equal "1" (total-review-test--flags)))
+                           (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+                             (total-review-forget (list buffer-file-name))
+                             (should (equal "0" (total-review-test--flags)))
+                             (total-review-untrack)
+                             (should-error (total-review-test--flags) :type 'user-error))))
+
+(ert-deftest total-review-merge-first-parent-wins ()
+  (total-review-test--repo "a\nb\n"
+                           (total-review-track)
+                           (let ((first (total-review-test--git "rev-parse" "HEAD")))
+                             (total-review-test--commit "a\nB\n")
+                             (revert-buffer t t)
+                             (goto-char (point-min))
+                             (total-review-mark-reviewed)
+                             (let ((second (total-review-test--git "rev-parse" "HEAD")))
+                               (total-review-test--commit "a\nC\n")
+                               (let ((merge (total-review-test--git
+                                             "commit-tree" "HEAD^{tree}" "-p" first "-p" second "-m" "Merge")))
+                                 (total-review-test--git "update-ref" "HEAD" merge))
+                               (revert-buffer t t)
+                               ;; First parent has an explicit all-zero row.
+                               (should (equal "00" (total-review-test--flags)))))))
+
+(ert-deftest total-review-profile-switch-restores-highlights ()
+  (total-review-test--repo "a\nb\n"
+                           (total-review-track)
+                           (total-review-mode 1)
+                           (let ((visitor (current-buffer)))
+                             ;; Restrict the profile switch to the fixture's visiting buffer.
+                             (cl-letf (((symbol-function 'buffer-list) (lambda (&rest _) (list visitor))))
+                               (total-review-switch-profile "second")
+                               (should-not total-review-mode)
+                               (should-not (file-exists-p (total-review--db-file)))
+                               (total-review-switch-profile "test")
+                               (should total-review-mode)
+                               (should (overlays-at (point-min)))))))
+
+(ert-deftest total-review-project-selection-and-report ()
+  (total-review-test--repo "one\ntwo"
+                           (with-temp-file "extra.txt" (insert "extra\n"))
+                           (with-temp-file "ignored.png" (insert "binary"))
+                           (total-review-test--git "add" "extra.txt" "ignored.png")
+                           (total-review-test--git "commit" "-qm" "Add files")
+                           (with-temp-file "unknown.txt" (insert "unknown"))
+                           (let* ((root (total-review--project-key))
+                                  (selection (total-review--project-selection root))
+                                  (report (generate-new-buffer " *test-report*"))
+                                  (get-buffer-fn (symbol-function 'get-buffer-create)))
+                             (unwind-protect
+                                 (progn
+                                   (should (= 2 (length (car selection))))
+                                   (should (= 2 (length (cdr selection))))
+                                   (cl-letf (((symbol-function 'y-or-n-p) #'always)
+                                             ((symbol-function 'total-review--show-skipped-project-files) #'ignore))
+                                     (total-review-track-project))
+                                   (should (= 2 (length (total-review--db-paths root))))
+                                   (cl-letf (((symbol-function 'get-buffer-create)
+                                              (lambda (name &rest args)
+                                                (if (equal name "*Total Review Report*") report
+                                                  (apply get-buffer-fn name args))))
+                                             ((symbol-function 'pop-to-buffer) #'ignore))
+                                     (total-review-report))
+                                   (with-current-buffer report
+                                     (should (search-forward "Reviewed 0 / 3 lines" nil t))
+                                     (should (search-forward "extra.txt" nil t))))
+                               (kill-buffer report)))))
+
+(ert-deftest total-review-narrowed-buffer-and-idle-refresh ()
+  (total-review-test--repo "α\nβ\nγ\n"
+                           (total-review-track)
+                           (total-review-mode 1)
+                           (goto-char (point-min))
+                           (forward-line)
+                           (narrow-to-region (point) (line-beginning-position 2))
+                           (total-review-mark-reviewed)
+                           (should (equal "010" (total-review-test--flags)))
+                           (should (buffer-narrowed-p))
+                           (widen)
+                           (goto-char (point-min))
+                           (insert "prefix ")
+                           (total-review--idle-refresh (current-buffer))
+                           (should-not total-review--refresh-timer)
+                           (should-not (overlays-at (point)))
+                           (forward-line 2)
+                           (should (overlays-at (point)))))
+
+(ert-deftest total-review-broken-diff-cannot-change-marks ()
+  (total-review-test--repo "foo\n"
+                           (total-review-track)
+                           (let ((diff-command "false"))
+                             (should-error (total-review-mark-reviewed)))
+                           (should (equal "0" (total-review-test--flags)))))
+
+(ert-deftest total-review-dired-operations ()
+  (total-review-test--repo "current\n"
+    (let* ((file buffer-file-name)
+           (dired-buffer (dired-noselect default-directory)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+            (with-current-buffer dired-buffer
+              (should (dired-goto-file file))
+              (total-review-track-dired))
+            (total-review-mark-reviewed)
+            (should (equal "1" (total-review-test--flags)))
+            (with-current-buffer dired-buffer (total-review-forget-dired))
+            (should (equal "0" (total-review-test--flags)))
+            (with-current-buffer dired-buffer (total-review-untrack-dired))
+            (should-error (total-review-test--flags) :type 'user-error))
+        (kill-buffer dired-buffer)))))
+
+(ert-deftest total-review-project-forget-missing ()
+  (total-review-test--repo "current\n"
+    (total-review-track)
+    (let ((root (total-review--project-key)))
+      (delete-file buffer-file-name)
+      (should-not (plist-get (total-review--collect root) :entries))
+      (should (equal (list buffer-file-name) (total-review--db-paths root)))
+      (cl-letf (((symbol-function 'yes-or-no-p) #'always))
+        (total-review-forget-missing-files))
+      (should-not (total-review--db-paths root)))))
+
+(ert-deftest total-review-nested-path-and-reopen ()
+  (total-review-test--repo "current\n"
+    (make-directory "sub")
+    (with-temp-file "sub/file [1].txt" (insert "a\nb"))
+    (total-review-test--git "add" "sub")
+    (total-review-test--git "commit" "-qm" "Nested")
+    (let ((path (expand-file-name "sub/file [1].txt")))
+      (with-current-buffer (find-file-noselect path)
+        (total-review-track)
+        (goto-char (point-max))
+        (total-review-mark-reviewed)
+        (kill-buffer (current-buffer)))
+      (with-current-buffer (find-file-noselect path)
+        (should (equal "01" (total-review-test--flags)))
+        (total-review--turn-on)
+        (should total-review-mode)))))
+
+(ert-deftest total-review-reject-invalid-profile ()
+  (dolist (name '("" "../oops" "/absolute" "a/b" "." ".."))
+    (should-error (total-review--db-file name))))
 
 (provide 'total-review-tests)
+;;; total-review-tests.el ends here
