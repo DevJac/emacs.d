@@ -12,8 +12,9 @@
 ;; Enable `total-review-mode' to highlight unreviewed lines. Use
 ;; `total-review-mark-reviewed' to mark the lines as reviewed.
 ;;
-;; Use `total-review-track' first. Tracking is explicit per profile.
-;; Use `total-review-report' for a summary of the Git repository.
+;; Use `total-review-track', or `total-review-track-project' to track
+;; the review progress of files, and then `total-review-report' to see
+;; that progress.
 ;;
 ;; Only files committed to Git can be reviewed. Review progress is
 ;; stored per blob (a specific version of a file's contents), and only
@@ -34,7 +35,7 @@
 ;; mark-reviewed - Mark a line as reviewed
 ;; mark-unreviewed - Mark a line as needing review
 ;; recover - Recover reviewed lines from similar historical Git versions
-;; track - Include the tracked file in reports
+;; track - Track review progress of the file
 ;; track-project - Track all files in the project
 ;; untrack - Erase the file’s review data and leave it untracked
 ;; report - See a report of tracked files and their reviewed lines
@@ -56,7 +57,7 @@
 (require 'sqlite)
 
 ;;; Configuration
-;; Each profile uses a separate database.  Project keys are Git roots.
+;; Each profile uses a separate database.
 ;; Use the switch command to change profiles and repaint visiting buffers.
 
 (declare-function dired-get-marked-files "dired")
@@ -66,15 +67,15 @@
   :group 'tools)
 
 (defcustom total-review-directory
-  (locate-user-emacs-file "total-review-0.7/")
+  (locate-user-emacs-file "total-review/")
   "Dedicated directory containing all Total Review SQLite databases."
   :type 'directory
   :group 'total-review)
 
 (defcustom total-review-profile "default"
   "Name of the active review profile.
-Each profile has one SQLite database, partitioned by project.
-Use the default profile name or any other valid string name.
+
+Each profile has one SQLite database.
 
 Profile names must begin with an alpha numeric character, followed by
 zero or more alpha numeric characters, underscores, periods, and
@@ -98,11 +99,46 @@ percentage for one recovery operation."
   :group 'total-review)
 
 ;;; Database
-;; A path is tracked exactly when at least one version exists.  Even a
-;; zero-line file has a row, whose flags are "".  No row means no review.
-;; Use --call-with-db for connection ownership and --with-profile-db for
-;; profile selection.  --db-load returns nil for an unknown version.
-;; --db-save writes just one version.  Only tracking may create a new path.
+;;
+;; The database stores review progress for individual versions of files
+;; in Git repositories.  Each review profile has its own SQLite database
+;; with a single table containing four columns:
+;;
+;;   project_root - The canonical absolute path to the Git repository root.
+;;   project_file - The file path relative to the Git repository root.
+;;   blob         - The Git blob ID identifying a particular version of
+;;                  the file's contents.
+;;   flags        - A string containing one character per line of the
+;;                  blob.  A '0' means the line needs review, and a '1'
+;;                  means the line has been reviewed.  For example,
+;;                  "101" represents a three-line file whose first and
+;;                  third lines have been reviewed.
+;;
+;; The first three columns together form the primary key.  This allows
+;; us to retain review progress for multiple versions of the same file
+;; independently.
+;;
+;; Throughout the database functions, the parameters ROOT, FILE, BLOB,
+;; and FLAGS correspond to these four columns.  DB is an open SQLite
+;; database connection.
+;;
+;; A file is considered tracked if at least one row exists for its
+;; ROOT and FILE, regardless of the blob or its flags.  An empty file
+;; has an empty flags string, "".  This is distinct from nil, which
+;; indicates that no review data was found.
+;;
+;; Use `total-review--call-with-db' to open a database, perform operations,
+;; and automatically close the connection afterward.
+;; Use `total-review--with-profile-db' to do the same with the active
+;; review profile's database.
+;;
+;; `total-review--db-load' retrieves the flags for a specific version.
+;; `total-review--db-save' inserts or updates the flags for a specific
+;; version without affecting other versions.
+;;
+;; Explicit tracking commands create the first database row for a
+;; file. Other operations may create rows for new blobs of an already
+;; tracked file, but should never implicitly start tracking a file.
 
 (cl-defun total-review--db-file (&optional (name total-review-profile))
   "Return the SQLite filename for profile NAME or the active profile."
