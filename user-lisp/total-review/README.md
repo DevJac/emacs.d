@@ -1,4 +1,4 @@
-# Total Review 0.7
+# Total Review 0.7.1
 
 Mark the lines you have personally reviewed in a Git project. The underline shows where you still have work to do. The report gives you the project-wide view.
 
@@ -7,7 +7,7 @@ Mark the lines you have personally reviewed in a Git project. The underline show
 Use Emacs 29.1 or later with SQLite support, Git and a command-line diff that accepts `-U0`. Check SQLite with `M-: (sqlite-available-p)`. Put the extracted directory on your load path. For example, if you extracted it under `user-emacs-directory/user-lisp/`, use
 
 ```elisp
-(add-to-list 'load-path (locate-user-emacs-file "user-lisp/total-review-0.7"))
+(add-to-list 'load-path (locate-user-emacs-file "user-lisp/total-review-0.7.1"))
 (require 'total-review)
 ;; Optional, automatically highlight files you have explicitly tracked.
 (global-total-review-mode 1)
@@ -64,7 +64,15 @@ Project tracking examines Git's index and nonignored untracked files. It skips p
 
 ## Storage and code tour
 
-Version 0.7 starts fresh. The default `total-review-directory` is `total-review-0.7/` under your Emacs configuration directory. Each profile has its own SQLite file. There is no migration. The active profile defaults to `"default"`. Set `total-review-profile` in your init file to choose a different startup profile.
+The default `total-review-directory` is now `total-review/` under your Emacs configuration directory. The 0.7 schema is unchanged. To continue using the previous location, put this before loading Total Review.
+
+```elisp
+(setq total-review-directory (locate-user-emacs-file "total-review-0.7/"))
+```
+
+The profile directory may be a symbolic link. Individual SQLite profile files must not be symbolic links. Git source files may be reached through directory aliases. A symlink at the final source component is excluded because Git records the link target name.
+
+Each profile has its own SQLite file. There is no migration. The active profile defaults to `"default"`. Set `total-review-profile` in your init file to choose a different startup profile.
 
 The table `trflags` has a composite primary key of `project_root`, `project_file` and `blob`. The fourth column, `flags`, contains one text digit per committed line. A row means the path is tracked, even when the flags string is empty. There is no serialized Lisp history, timestamp, or persistent buffer-local copy of the flags. A rename, different checkout root or different profile has a separate history.
 
