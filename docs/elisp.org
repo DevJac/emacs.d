@@ -1,0 +1,66 @@
+* Fundamentals
+** Fundamental Types
+#+begin_src emacs-lisp
+  ;;; boolean
+  nil       ; this is the ONLY false value
+  0         ; true
+  ""        ; true
+  '(asdf)   ; true
+  ;;; integer
+  42
+  -7
+  ;;; float
+  3.14
+  1.0e6
+  ;;; character
+  ?a        ; this is character 'a', which is represented with integer 97
+  ;;; string
+  "hello"
+  ;;; symbol
+  'foo
+  nil
+  t
+  ;;; cons cell
+  '(a . b)
+  ;;; list
+  '(a b c)                          ; this
+  '(a . (b . (c . nil)))            ; is equivalent to this
+  (cons 'a (cons 'b (cons 'c nil))) ; and this is equivalent too
+  ;;; vector
+  [1 2 3]
+  ;;; bool vector
+  #$3"..."
+  ;;; char table
+  (make-char-table 'foo)
+  ;;; hash table
+  (make-hash-table)
+#+end_src
+** Emacs types
+- Buffers
+- Windows
+- Frames
+- Markers
+- Overlays
+- Processes
+- Records
+- Fonts
+** Evaluation Rules
+- Numbers and strings evaluate to themselves
+- Symbols generally evaluate to their variable values
+- Lists are interpreted as function calls; aka, s-expressions
+- Quoting suppresses evaluation
+** Equality
+#+begin_src emacs-lisp
+  (eq a b)      ; Same object?
+  (eql a b)     ; Same object or equivalent number?
+  (equal a b)   ; Structurally equivalent?
+  (= a b)       ; Numerically equal?
+#+end_src
+** Error Handling / Control Jumping
+~unwind-protect~ and ~condition-case~ together can achive what ~try~, ~except~, and ~finally~ do in Python.
+
+~unwind-protect~ ensures ~finally~-like code runs.
+
+~condition-case~ and ~signal~ are for exception handling and throwing--or rather, signaling--errors.
+
+~throw~ and ~catch~ exist in Elisp, but they are used for algorithmic control-flow rather than signaling errors or exceptions. They are like statement-labels in Java that allow jumping over many control structures as part of an algorithm, but more powerful.
