@@ -100,8 +100,11 @@ percentage for one recovery operation."
 
 ;;; Database
 ;;
-;; The database stores review progress for individual versions of files
-;; in Git repositories.  Each review profile has its own SQLite database
+;; The database stores review data for many versions of each file.
+;; These many versions align with "blobs" in a git repository. Git
+;; stores a "blob" for every version of a file it has ever stored.
+;;
+;; Each review profile has its own SQLite database
 ;; with a single table containing four columns:
 ;;
 ;;   project_root - The canonical absolute path to the Git repository root.
@@ -201,12 +204,12 @@ The database is initialized before FUNCTION receives it."
 
 (defun total-review--with-profile-db (function &optional create)
   "Call FUNCTION with the active database, creating it only if CREATE."
-  (let ((path (total-review--db-file)))
-    (when (file-symlink-p path)
+  (let ((db-filepath (total-review--db-file)))
+    (when (file-symlink-p db-filepath)
       (user-error "Refusing a symbolic-link database"))
-    (when create (make-directory (file-name-directory path) t))
-    (when (or create (file-exists-p path))
-      (total-review--call-with-db path function))))
+    (when create (make-directory (file-name-directory db-filepath) t))
+    (when (or create (file-exists-p db-filepath))
+      (total-review--call-with-db db-filepath function))))
 
 (defun total-review--db-tracked-p (db root file)
   "Return non-nil if DB has any version of FILE under ROOT."
