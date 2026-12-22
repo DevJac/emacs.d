@@ -28,11 +28,27 @@
      (unwind-protect
          (with-temp-buffer
            (make-directory root)
-           (setq default-directory root buffer-file-name (expand-file-name "a" root))
+           (setq default-directory root)
            (total-review--git root "init" "-q")
-           ,@body)
+           ;; Give the buffer a filename only while the test runs.
+           ;;
+           ;; Tests edit the buffer to simulate unsaved changes.  Once
+           ;; the binding ends, Emacs can discard the temporary buffer
+           ;; without asking whether to save those changes.
+           (let ((buffer-file-name (expand-file-name "a" root)))
+             ,@body))
        (when total-review--db (sqlite-close total-review--db))
        (delete-directory directory t))))
+
+(ert-deftest total-review-test-discard-unsaved-edits ()
+  "Check that an interrupted test leaves no file to save at cleanup."
+  (let (temporary)
+    (catch 'stop
+      (total-review-test--project
+        (setq temporary (current-buffer))
+        (insert "unsaved edit")
+        (throw 'stop nil)))
+    (should-not (buffer-live-p temporary))))
 
 (defun total-review-test--commit (content &optional path)
   "Commit CONTENT at PATH and return its blob ID."
