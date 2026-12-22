@@ -1,6 +1,6 @@
 ;;; total-review.el --- Total Reviews, Not Total Rewrites -*- lexical-binding: t; -*-
 
-;; Version: 0.7.1
+;; Version: 0.7.2
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, convenience
 
@@ -56,16 +56,21 @@
 (require 'subr-x)
 (require 'sqlite)
 
-;;; Path conventions
+;;; Path variable name conventions
 ;;
-;; For ROOT "/home/devjac/project/" and RELATIVE-FILEPATH "src/main.el",
-;; FILEPATH is "/home/devjac/project/src/main.el", DIR is the containing
-;; directory "/home/devjac/project/src/" and FILENAME is "main.el".
+;; Consider "/home/user/project/src/main.el":
+;; ROOT is "/home/user/project/"
+;; RELATIVE-FILEPATH is "src/main.el"
+;; FILEPATH is "/home/user/project/src/main.el"
+;; DIR is "/home/user/project/src/"
+;; FILENAME is "main.el"
 ;;
 ;; FILEPATH is absolute.  DIR is absolute with a trailing slash.  ROOT
 ;; is a Git working tree's canonical DIR.  RELATIVE-FILEPATH is always
-;; relative to ROOT, independent of the current buffer's default-directory.
-;; A filepath can refer to a missing file, for example after checkout.
+;; relative to ROOT, independent of the current buffer's
+;; default-directory.  Path-related variables can refer to a missing
+;; file or directory.  For example, the database might contain review
+;; data about a file that exists only on another branch.
 ;; DB is an open SQLite connection.  DB-FILEPATH names its file on disk.
 
 ;;; Configuration
@@ -113,8 +118,9 @@ percentage for one recovery operation."
 ;;; Database
 ;;
 ;; The database stores review data for many versions of each file.
-;; Git identifies file contents by a blob ID.  Two commits with
-;; identical contents for a given filepath share a single review row.
+;; Each distinct version of a file's contents in Git has its own blob ID.
+;; If two commits contain identical contents for a file at the same
+;; filepath, they share a review row.
 ;;
 ;; Each review profile has its own SQLite database
 ;; with a single table containing four columns:
@@ -155,8 +161,7 @@ percentage for one recovery operation."
 ;; tracked file, but should never implicitly start tracking a file.
 
 (cl-defun total-review--db-filepath (&optional (name total-review-profile))
-  "Return the absolute SQLite filepath for profile NAME or the active profile.
-Reject a symbolic link at the profile file.  Allow linked directories."
+  "Return the absolute SQLite filepath for profile NAME or the active profile."
   (unless (and (stringp name)
                ;; This regex matches the following:
                ;; beginning of string
@@ -165,12 +170,7 @@ Reject a symbolic link at the profile file.  Allow linked directories."
                ;; end string
                (string-match-p "\\`[[:alnum:]][[:alnum:]_.-]*\\'" name))
     (error "Invalid Total Review profile name: %S" name))
-  ;; The directory may be a symlink.  Reject a link at the profile
-  ;; itself so opening and deleting a profile refer to the same file.
-  (let ((db-filepath (expand-file-name (concat name ".sqlite") total-review-directory)))
-    (when (file-symlink-p db-filepath)
-      (user-error "Profile database is a symbolic link: %s" db-filepath))
-    db-filepath))
+  (expand-file-name (concat name ".sqlite") total-review-directory))
 
 (defun total-review--db-initialize (db)
   "Ensure the database DB has an appropriate table."
@@ -290,19 +290,24 @@ is non-nil.  Only explicit tracking requests creation."
 ;; and kill the returned buffer when done, even if the comparison fails.
 
 (defun total-review--source-exclusion (filepath)
-  "Return a reason to exclude FILEPATH, or nil for local regular files.
-Check the last component before resolving directory aliases.  Git stores
-a symbolic link's target name while a visiting buffer holds its contents."
+  "Return a reason to exclude FILEPATH, or nil for local regular files."
   (cond ((file-remote-p filepath) "remote file")
-        ((file-symlink-p filepath) "symbolic link")
         ((not (file-regular-p filepath)) "not a regular file")))
 
+(defun total-review--source-filepath (filepath)
+  "Return FILEPATH with its containing directory resolved to an absolute path.
+Keep the filename unchanged so Git can identify the entry at that filename.
+The file need not exist."
+  (expand-file-name (concat "./" (file-name-nondirectory filepath))
+                    (file-truename (file-name-directory filepath))))
+
 (defun total-review--current-filepath ()
-  "Return the current buffer's canonical local filepath or signal a user error."
+  "Return the current local regular filepath or signal a user error.
+Resolve the containing directory and preserve the filename."
   (unless buffer-file-name (user-error "Buffer is not visiting a file"))
   (let ((reason (total-review--source-exclusion buffer-file-name)))
     (when reason (user-error "Cannot review %s: %s" buffer-file-name reason)))
-  (file-truename buffer-file-name))
+  (total-review--source-filepath buffer-file-name))
 
 (defun total-review--git-output (&rest args)
   "Run Git with ARGS in `default-directory'.  Drop one trailing newline.
@@ -324,16 +329,20 @@ Return nil for a nonzero exit status, keeping stderr out of the result."
       (user-error "Not inside a local Git repository")))
 
 (defun total-review--git-blob (root commit relative-filepath)
-  "Find the blob for RELATIVE-FILEPATH in COMMIT under ROOT."
+  "Find the regular file's blob for RELATIVE-FILEPATH in COMMIT under ROOT.
+Git records the target path of a symbolic link as its blob contents.
+Such blobs and other non-regular Git entries cannot be reviewed."
   (let ((entry (total-review--git-output
                 "-C" root "--literal-pathspecs" "ls-tree" "-z" commit "--" relative-filepath)))
     (when (and entry (string-match "\\`100[0-7]+ blob \\([0-9a-f]+\\)\t" entry))
       (match-string 1 entry))))
 
 (defun total-review--committed-info (filepath)
-  "Look up a canonical local regular FILEPATH in its Git repository.
-Return nil if absent from HEAD.  On success, the returned plist contains
-the filepath and the exact commit and blob used for this operation."
+  "Look up a local regular FILEPATH in its Git repository.
+FILEPATH must have a resolved containing directory, as returned by
+`total-review--source-filepath'.  Return nil if HEAD lacks a regular
+file at that path.  On success, the plist contains the filepath and
+the exact commit and blob used for this operation."
   (let* ((root (total-review--git-root (file-name-directory filepath)))
          (relative-filepath (and root (file-relative-name filepath root)))
          (head (and root (total-review--git-output "-C" root "rev-parse" "--verify" "HEAD")))
@@ -345,7 +354,7 @@ the filepath and the exact commit and blob used for this operation."
 (defun total-review--git-info (filepath)
   "Return committed information for a candidate FILEPATH, or nil if ineligible."
   (when (and filepath (not (total-review--source-exclusion filepath)))
-    (total-review--committed-info (file-truename filepath))))
+    (total-review--committed-info (total-review--source-filepath filepath))))
 
 (defun total-review--git-attributes ()
   "Require a committed file for a command in the current buffer."
@@ -801,16 +810,25 @@ Overlays follow edits and are rebuilt on save, refresh, or after
       (total-review--clear-highlights))))
 
 
+(defun total-review--visiting-buffers (filepath)
+  "Return buffers with the same review filepath as FILEPATH.
+A buffer visiting a different filename can have separate review marks,
+even if both filenames refer to the same file on disk."
+  (cl-loop for buffer in (buffer-list)
+           when (with-current-buffer buffer
+                  (and buffer-file-name
+                       (not (file-remote-p buffer-file-name))
+                       (equal filepath (total-review--source-filepath buffer-file-name))))
+           collect buffer))
+
 (defun total-review--update-visitors (filepath &optional reset)
   "Refresh buffers visiting FILEPATH, or disable them after a RESET."
-  (dolist (buffer (buffer-list))
+  (dolist (buffer (total-review--visiting-buffers filepath))
     (with-current-buffer buffer
-      (when (and buffer-file-name (not (file-remote-p buffer-file-name))
-                 (equal filepath (file-truename buffer-file-name)))
-        (cond (reset (total-review--reset-buffer buffer))
-              (total-review-mode (total-review--after-save))
-              ((or global-total-review-mode total-review--wanted)
-               (total-review--turn-on)))))))
+      (cond (reset (total-review--reset-buffer buffer))
+            (total-review-mode (total-review--after-save))
+            ((or global-total-review-mode total-review--wanted)
+             (total-review--turn-on))))))
 
 ;;; Tracking
 ;; Tracking is explicit, including when global mode is on.  --track-info
@@ -848,7 +866,7 @@ Overlays follow edits and are rebuilt on save, refresh, or after
   (interactive)
   (unless (and buffer-file-name (not (file-remote-p buffer-file-name)))
     (user-error "No local file"))
-  (let* ((filepath (file-truename buffer-file-name))
+  (let* ((filepath (total-review--source-filepath buffer-file-name))
          (root (total-review--require-root filepath))
          (relative-filepath (file-relative-name filepath root)))
     (unless (total-review--tracked-p root relative-filepath) (user-error "File is not tracked"))
@@ -860,7 +878,7 @@ Overlays follow edits and are rebuilt on save, refresh, or after
   (unless (derived-mode-p 'dired-mode) (user-error "Run this command in Dired"))
   (cl-loop for filepath in (delete-dups (dired-get-marked-files))
            unless (total-review--source-exclusion filepath)
-           collect (file-truename filepath)))
+           collect (total-review--source-filepath filepath)))
 
 ;;;###autoload
 (defun total-review-track-dired ()
@@ -935,10 +953,13 @@ Overlays follow edits and are rebuilt on save, refresh, or after
     (dolist (relative-filepath (delete-dups (split-string output "\0" t)))
       (let* ((filepath (expand-file-name (concat "./" relative-filepath) root))
              (reason (total-review--project-file-skip-reason filepath))
-             (info (unless reason (total-review--committed-info filepath))))
-        (if (and info (equal root (plist-get info :root)))
+             (info (unless reason
+                     (total-review--committed-info
+                      (total-review--source-filepath filepath)))))
+        (if (and (equal filepath (plist-get info :filepath))
+                 (equal root (plist-get info :root)))
             (push info eligible)
-          (push (cons filepath (or reason "not committed in this Git root")) skipped))))
+          (push (cons filepath (or reason "not a regular file committed at this path")) skipped))))
     (cons (nreverse eligible) (nreverse skipped))))
 
 (defun total-review--show-skipped-project-files (root skipped)
@@ -1037,7 +1058,7 @@ but inaccessible directory, or a dangling symbolic link, as absent."
       (while (not done)
         (setq parent (file-name-directory candidate))
         (cond
-         ((or (file-exists-p candidate) (file-symlink-p candidate))
+         ((file-attributes candidate)
           (setq done t))
          ((or (not parent) (equal candidate (directory-file-name parent)))
           (setq done t))
@@ -1047,8 +1068,7 @@ but inaccessible directory, or a dangling symbolic link, as absent."
           (setq missing (not (member (file-name-nondirectory candidate)
                                      (directory-files parent nil nil t)))
                 done t))
-         ((or (file-exists-p (directory-file-name parent))
-              (file-symlink-p (directory-file-name parent)))
+         ((file-attributes (directory-file-name parent))
           (setq done t))
          (t (setq candidate (directory-file-name parent)))))
       missing)))
@@ -1072,8 +1092,10 @@ UNTRACK removes all rows.  Missing files also lose their tracking."
                  (relative-filepath (file-relative-name filepath root))
                  (info (unless untrack (total-review--git-info filepath)))
                  (blob (plist-get info :blob)))
-            (when (and info (not (equal root (plist-get info :root))))
-              (user-error "Repository changed for %s" filepath))
+            (when (and info
+                       (not (and (equal root (plist-get info :root))
+                                 (equal filepath (plist-get info :filepath)))))
+              (user-error "File now resolves to a different path: %s" filepath))
             (total-review--with-profile-db
              (lambda (db)
                (when (total-review--db-tracked-p db root relative-filepath)
@@ -1362,7 +1384,7 @@ THRESHOLD (0-100) instead of using `total-review-recover-similarity-threshold'."
 Use the same Git identity for selection and synchronization.  A temporary
 buffer needs only the file contents and never pretends to visit a file."
   (let* ((filepath (plist-get info :filepath))
-         (buffer (find-buffer-visiting filepath)))
+         (buffer (car (total-review--visiting-buffers filepath))))
     (if buffer
         (with-current-buffer buffer
           (let ((result (total-review--sync info)))
@@ -1556,12 +1578,11 @@ database with separate Git roots."
 
 ;;;###autoload
 (defun total-review-forget-profile (name)
-  "Delete all review data and tracking in profile NAME after confirmation.
+  "Delete the database file for profile NAME after confirmation.
 Select an existing profile, including default, with minibuffer completion.
-Delete its SQLite database, including all projects.  If NAME is the
-active profile, leave it selected but clear open-buffer review state,
-including highlighting and pending refresh timers.  Other profiles and
-source files are not modified."
+If the database file is a symbolic link, delete the link and leave its
+target database intact.  If NAME is the active profile, leave it selected
+but clear open-buffer highlighting and pending refresh timers."
   (interactive
    (let ((profiles (total-review--existing-profiles)))
      (unless profiles (user-error "Total Review: no saved profiles"))
@@ -1575,7 +1596,7 @@ source files are not modified."
         (progn (message "Total Review: no saved database for profile %s" name)
                nil)
       (when (yes-or-no-p
-             (format "Delete ALL Total Review data and tracking for profile %s? "
+             (format "Delete Total Review profile file for %s? "
                      name))
         (delete-file db-filepath)
         (when active

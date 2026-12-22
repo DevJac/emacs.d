@@ -1,4 +1,4 @@
-# Total Review 0.7.1
+# Total Review 0.7.2
 
 Mark the lines you have personally reviewed in a Git project. The underline shows where you still have work to do. The report gives you the project-wide view.
 
@@ -7,7 +7,7 @@ Mark the lines you have personally reviewed in a Git project. The underline show
 Use Emacs 29.1 or later with SQLite support, Git and a command-line diff that accepts `-U0`. Check SQLite with `M-: (sqlite-available-p)`. Put the extracted directory on your load path. For example, if you extracted it under `user-emacs-directory/user-lisp/`, use
 
 ```elisp
-(add-to-list 'load-path (locate-user-emacs-file "user-lisp/total-review-0.7.1"))
+(add-to-list 'load-path (locate-user-emacs-file "user-lisp/total-review-0.7.2"))
 (require 'total-review)
 ;; Optional, automatically highlight files you have explicitly tracked.
 (global-total-review-mode 1)
@@ -56,11 +56,11 @@ All names below have the `total-review-` prefix except `global-total-review-mode
 | `forget`, `forget-dired` | Clear all versions for selected paths. Keep present committed files tracked at zero. Use a prefix with `forget` for the current file. |
 | `untrack`, `untrack-dired` | Remove tracking **and all saved versions** for the selected paths. |
 | `forget-missing-files` | Remove tracking and history for missing paths. Beware of paths missing only on the current branch. |
-| `forget-project`, `forget-profile` | Erase tracking and history for this root or every root in the selected profile. |
+| `forget-project`, `forget-profile` | Erase tracking and history for this root or delete the selected profile database file. |
 
 Destructive commands ask for confirmation. Resetting a path without an available committed file removes its tracking. Switching branches on its own never purges missing paths.
 
-Project tracking examines Git's index and nonignored untracked files. It skips paths absent from HEAD, symlinks, nonregular files, database files, likely binaries and files larger than 1 MiB. See `total-review-binary-extensions` and `total-review-max-file-size`. Project operations run synchronously and may take time on large repositories.
+Project tracking examines Git's index and nonignored untracked files. It skips paths without an ordinary file entry in HEAD, nonregular files on disk, database files, likely binaries and files larger than 1 MiB. See `total-review-binary-extensions` and `total-review-max-file-size`. Project operations run synchronously and may take time on large repositories.
 
 ## Storage and code tour
 
@@ -70,7 +70,9 @@ The default `total-review-directory` is now `total-review/` under your Emacs con
 (setq total-review-directory (locate-user-emacs-file "total-review-0.7/"))
 ```
 
-The profile directory may be a symbolic link. Individual SQLite profile files must not be symbolic links. Git source files may be reached through directory aliases. A symlink at the final source component is excluded because Git records the link target name.
+Symbolic links to profile databases and their containing directories are allowed. Two profile names can therefore share a database. Forgetting a profile whose database file is a symbolic link removes the link, leaving its target database intact.
+
+Total Review resolves the containing directory of a source file to its canonical path, keeping the filename unchanged. Git's committed file type determines whether the file is eligible for review. A committed symbolic link is excluded because its blob contains the link target path. If an ordinary committed file is temporarily replaced with a symbolic link in the working tree, Total Review compares the current buffer contents against the ordinary committed file, as with any other uncommitted change.
 
 Each profile has its own SQLite file. There is no migration. The active profile defaults to `"default"`. Set `total-review-profile` in your init file to choose a different startup profile.
 
