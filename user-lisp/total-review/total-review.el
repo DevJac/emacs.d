@@ -1,7 +1,7 @@
 ;;; total-review.el --- Review committed lines in Git projects -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 1.2
+;; Version: 1.3
 
 ;;; Commentary:
 
@@ -33,20 +33,134 @@
 (require 'dired)
 (require 'sqlite)
 (require 'subr-x)
-(require 'tabulated-list)
+(require 'button)
 
-;; Names describe what variables hold.
+;;; Naming conventions
 ;;
-;; A project has a root (absolute directory string with trailing slash).
-;; A path is relative to that root.  A filename is an absolute string.
-;; A revision names a commit.  A blob-id is the full Git object name
-;; of committed content.  Content is text.  A buffer is an Emacs object.
+;; Projects and files
 ;;
-;; The db is an open SQLite connection.  A row describes one version
-;; of one path.  Reviewed is a bool-vector and packed is a byte string.
-;; Lines start at one.  Vector indices start at zero.  A line-map holds
-;; old line numbers or nil.  Prefixes like old- and head- qualify a name
-;; without changing its type.
+;; A single file has several names here.  Git and SQLite use a path
+;; relative to the project root.  Emacs can visit the same file by
+;; its absolute filename.
+;;
+;; root
+;;   Absolute directory name of the Git working tree, as a string
+;;   with a trailing slash.  This identifies the project in SQLite.
+;;   Example: "/home/devin/projects/riftlike/"
+;;
+;; path
+;;   File name relative to root, as a string.
+;;   Example: "src/player.gd"
+;;
+;; filename
+;;   Absolute file name, as a string.
+;;   Example: "/home/devin/projects/riftlike/src/player.gd"
+;;
+;; directory
+;;   Absolute name of the temporary directory used for a diff.
+;;   The string need not end in a slash.
+;;
+;; Git and file contents
+;;
+;; revision
+;;   String naming a commit.  Git accepts a name such as "HEAD"
+;;   or a commit ID here.
+;;
+;; parent
+;;   Full commit ID of an immediate parent of HEAD, as a string.
+;;   A merge can have more than one parent.
+;;
+;; blob-id, id
+;;   Full Git object ID of a committed file's contents, as a string.
+;;   Two commits can have the same blob ID for a path if the file
+;;   didn't change between them.
+;;
+;; content
+;;   String containing the text of a file or blob.  When comparing
+;;   two versions, old-content and new-content name the two strings.
+;;
+;; working
+;;   Text used to find a line we can visit.  Take it from the
+;;   visiting buffer, including unsaved edits, or read it from disk
+;;   if the file has no visiting buffer.
+;;
+;; Database
+;;
+;; total-review--db
+;;   Open SQLite connection object, or nil before opening it.
+;;
+;; total-review--db-filename
+;;   Absolute filename of the database opened by total-review--db.
+;;   The user can change total-review-database-file while the old
+;;   connection is still open.
+;;
+;; row
+;;   One result row from SQLite.  Its elements correspond to the
+;;   columns selected by the query.
+;;
+;; packed
+;;   Byte string containing the review bits stored in a SQLite BLOB.
+;;   The first line occupies the high bit of the first byte.  The
+;;   line_count column tells us where the meaningful bits end.
+;;
+;; Review data
+;;
+;; reviewed, bits
+;;   Bool-vector with one bit per committed line.  A set bit means
+;;   the line has been reviewed.  See below for the separate use
+;;   of reviewed when printing a report row.
+;;
+;; previous, saved
+;;   Review vectors retrieved from SQLite, or nil if absent.
+;;   Automatic transfer looks for a parent's previous review.
+;;   Manual transfer starts with the review saved for HEAD.
+;;
+;; line
+;;   One-based line number.  Line 1 has its review bit at index 0.
+;;
+;; index
+;;   Zero-based position.  During random selection it starts as an
+;;   offset among all pending lines and becomes an offset within
+;;   the chosen file.
+;;
+;; line-map
+;;   Vector indexed by new line number minus one.  Each entry is
+;;   the corresponding old line number, or nil for a changed or
+;;   inserted line.  For example, [1 nil 2] maps new line 3 to
+;;   old line 2.
+;;
+;; view
+;;   List of (ROOT PATH BLOB-ID REVIEWED LINE-MAP) for one command.
+;;   REVIEWED belongs to HEAD.  LINE-MAP tells us which bit, if any,
+;;   belongs to each line of the current buffer.
+;;
+;; Emacs
+;;
+;; buffer
+;;   An Emacs buffer object.  Looking up a visiting buffer can
+;;   return nil if the file isn't open.
+;;
+;; beg, end, pos
+;;   Buffer positions when working with Emacs text.  In the check
+;;   for long lines, start and end are offsets into a string instead.
+;;
+;; overlay
+;;   An Emacs overlay object used to display unreviewed text.
+;;
+;; Project report
+;;
+;; rows
+;;   List of vectors, one per file included in the totals.  Each
+;;   vector holds [REVIEWED PENDING COUNT PERCENT PATH].
+;;
+;; reviewed, pending, count
+;;   Integer counts of reviewed, unreviewed and total committed
+;;   lines in a report row.  While building the row, k is the
+;;   reviewed count and n is the total.
+;;
+;; done, total
+;;   Project-wide counts of reviewed and committed lines in the
+;;   report.  In random selection, total counts pending candidates.
 
 (defgroup total-review nil
   "Review committed lines in Git projects."
@@ -835,51 +949,103 @@ confirming removal of their history across branches."
                             (list root path))))
         (total-review--sync root)))))
 
+;;; Project progress
+
+(defun total-review--project-reviews (root function)
+  "Call FUNCTION with the path, blob ID and review for each tracked file.
+
+Both the report and random navigation start with committed lines.
+A single tree listing identifies the versions in HEAD.  Only new
+versions need Git contents to initialize their review.
+
+Return (ABSENT ERRORS) so one unreadable review need not hide
+the rest of the project."
+  (let ((tree (make-hash-table :test #'equal)) absent errors)
+    (pcase-dolist (`(,path . ,id) (total-review--tree root "HEAD"))
+      (puthash path id tree))
+    (with-sqlite-transaction (total-review--db)
+      (dolist (path (total-review--paths root))
+        (if-let* ((id (gethash path tree)))
+            (when-let* ((bits (condition-case err
+                                  (total-review--head-review root path id)
+                                (error
+                                 (push (format "%s — %s" path (error-message-string err))
+                                       errors)
+                                 nil))))
+              (funcall function path id bits))
+          (push path absent))))
+    (list (nreverse absent) (nreverse errors))))
+
 ;;; Project navigation
+
+(defun total-review--pending-lines (root filename id bits)
+  "Find the working lines in FILENAME still awaiting review.
+
+A committed line can disappear during editing.  Compare blob ID
+in ROOT with the live buffer when possible.  Only unchanged lines
+with clear review BITS can be visited."
+  (let ((buffer (get-file-buffer filename)))
+    (when (or buffer (and (file-regular-p filename) (file-readable-p filename)
+                          (file-in-directory-p filename root)))
+      (let* ((content (total-review--content root id))
+             (working (if buffer
+                          (with-current-buffer buffer
+                            (save-restriction
+                              (widen)
+                              (buffer-substring-no-properties (point-min) (point-max))))
+                        (with-temp-buffer
+                          (insert-file-contents filename)
+                          (buffer-string))))
+             (line-map (total-review--line-map content working)))
+        (unless (= (length bits) (total-review--line-count content))
+          (error "Review length disagrees with HEAD for %s" filename))
+        (cl-loop for old across line-map for line from 1
+                 when (and old (not (aref bits (1- old)))) collect line)))))
+
+(defun total-review--random-target (root)
+  "Choose a (filename . line) uniformly among eligible lines in ROOT.
+
+Imagine numbering all pending lines across the project.  We can
+pick a number and locate its file using only the counts in SQLite.
+The actual line numbers can wait until we know which file to open."
+  (let ((total 0) candidates target)
+    (let ((errors
+           (cadr (total-review--project-reviews
+                  root (lambda (path id bits)
+                         (let ((n (- (length bits) (bool-vector-count-population bits))))
+                           (when (> n 0)
+                             (cl-incf total n)
+                             (push (list n (expand-file-name (concat "./" path) root)
+                                         id bits nil) candidates))))))))
+      (when errors (message "Skipped %d unreadable reviews" (length errors))))
+    (while (and (> total 0) (not target))
+      (let ((index (random total))
+            (rest candidates))
+        (while (>= index (caar rest))
+          (cl-decf index (caar rest))
+          (setq rest (cdr rest)))
+        ;; Some of the file's pending lines may be gone.
+        ;;
+        ;; Give each surviving line one slot at the front of this
+        ;; file's range.  If we picked an empty slot, discard all
+        ;; empty slots for this file and draw again across the project.
+        ;; Each retry reduces TOTAL and keeps the remaining odds equal.
+        (pcase-let* ((`(,count ,filename ,id ,bits ,cached) (car rest))
+                     (lines (or cached (total-review--pending-lines root filename id bits))))
+          (if-let* ((line (nth index lines)))
+              (setq target (cons filename line))
+            (cl-decf total (- count (length lines)))
+            (setcar rest (list (length lines) filename id bits lines))))))
+    (or target (user-error "No unchanged unreviewed lines to visit"))))
 
 (defun total-review-random-project ()
   "Visit a random unreviewed line in this project.
 
-A file with ten lines left should be ten times as likely to come
-up as a file with one.  Count only lines still present and unchanged
-in the working copy, including unsaved edits in visiting buffers."
+Each unchanged pending line has the same chance of being picked.
+Unsaved edits count when deciding which lines are still present."
   (interactive)
-  (let* ((root (total-review--root))
-         (tracked (make-hash-table :test #'equal))
-         (seen 0) target line)
-    (dolist (path (total-review--paths root)) (puthash path t tracked))
-    (pcase-dolist (`(,path . ,id) (total-review--tree root "HEAD"))
-      (when (gethash path tracked)
-        (let* ((filename (expand-file-name (concat "./" path) root))
-               (buffer (get-file-buffer filename))
-               (bits (total-review--head-review root path id)))
-          (when (and (< (bool-vector-count-population bits) (length bits))
-                     (or buffer (and (file-regular-p filename) (file-readable-p filename)
-                                     (file-in-directory-p filename root))))
-            (let* ((content (total-review--content root id))
-                   (working (if buffer
-                                (with-current-buffer buffer
-                                  (save-restriction
-                                    (widen)
-                                    (buffer-substring-no-properties (point-min) (point-max))))
-                              (with-temp-buffer
-                                (insert-file-contents filename)
-                                (buffer-string))))
-                   (line-map (total-review--line-map content working)))
-              (unless (= (length bits) (total-review--line-count content))
-                (error "Review length disagrees with HEAD for %s" path))
-              ;; Keep one choice as we scan.
-              ;;
-              ;; The first eligible line wins automatically.  The second
-              ;; replaces it half the time, the third a third of the time,
-              ;; and so on.  Each line ends up equally likely to survive.
-              (dotimes (i (length line-map))
-                (let ((old (aref line-map i)))
-                  (when (and old (not (aref bits (1- old)))
-                             (zerop (random (cl-incf seen))))
-                    (setq target filename line (1+ i))))))))))
-    (unless target (user-error "No unchanged unreviewed lines to visit"))
-    (find-file target)
+  (pcase-let ((`(,filename . ,line) (total-review--random-target (total-review--root))))
+    (find-file filename)
     (unless total-review-mode (total-review-mode 1))
     (widen)
     (goto-char (point-min))
@@ -887,71 +1053,106 @@ in the working copy, including unsaved edits in visiting buffers."
 
 ;;; Reporting
 
+(defvar-local total-review--sort-column 4)
+(defvar-local total-review--descending nil)
+
 (defun total-review--visit (button)
-  "Visit the report path at BUTTON and show its first outstanding group."
-  (let ((filename (expand-file-name (button-get button 'path))))
+  "Visit the path at BUTTON and jump to its first unreviewed group."
+  (let ((filename (expand-file-name (concat "./" (button-get button 'path)))))
     (unless (file-regular-p filename) (user-error "Missing working file"))
     (find-file filename)
     (unless total-review-mode (total-review-mode 1))
     (when-let* ((beg (car (total-review-refresh))))
       (goto-char beg))))
 
+(defun total-review--sort-report (button)
+  "Sort by the column at BUTTON, reversing a repeated selection."
+  (let ((column (button-get button 'column)))
+    (setq total-review--descending (and (= column total-review--sort-column)
+                                        (not total-review--descending))
+          total-review--sort-column column)
+    (total-review--render-report)))
 
-(defun total-review--report-entries ()
-  "Build the sortable rows and project totals for the report.
+(defun total-review--render-report (&rest _revert-args)
+  "Rebuild the report in the current buffer.
 
-Progress describes HEAD.  A path absent from this commit stays
-tracked but contributes no lines to the total."
-  (let ((root default-directory)
-        (tree (make-hash-table :test #'equal))
-        (total 0) (done 0) rows)
-    (pcase-dolist (`(,path . ,blob-id) (total-review--tree root "HEAD"))
-      (puthash path blob-id tree))
-    (with-sqlite-transaction (total-review--db)
-      (dolist (path (total-review--paths root))
-        (if-let* ((blob-id (gethash path tree))
-                  (reviewed (total-review--head-review root path blob-id)))
-            (let ((n (length reviewed))
-                  (k (bool-vector-count-population reviewed)))
-              (cl-incf total n)
-              (cl-incf done k)
-              (push (list path (vector (list (string-replace "\n" "\\n" path)
-                                             'path path 'action #'total-review--visit)
-                                       (number-to-string n) (number-to-string k)
-                                       (number-to-string (- n k))
-                                       (format "%.1f%%" (if (zerop n) 100.0 (/ (* 100.0 k) n)))))
-                    rows))
-          (push (list path (vector (string-replace "\n" "\\n" path) "-" "-" "-" "Absent")) rows))))
-    (setq-local mode-line-process
-                (format " %d files | %d lines | %d reviewed | %d left | %.1f%%%%"
-                        (length rows) total done (- total done)
-                        (if (zerop total) 100.0 (/ (* 100.0 done) total))))
-    (nreverse rows)))
-
-(defun total-review--numeric-sort (column)
-  "Return a comparison function for numeric COLUMN in the report."
-  (lambda (a b)
-    (< (string-to-number (aref (cadr a) column))
-       (string-to-number (aref (cadr b) column)))))
+Each row holds the numbers shown in the report followed by the
+relative path.  Keeping numbers unformatted until the last step
+lets us sort percentages and counts by their actual values."
+  (let* ((inhibit-read-only t)
+         (root default-directory)
+         (total 0) (done 0) rows
+         (diagnostics
+          (total-review--project-reviews
+           root (lambda (path _id bits)
+                  (let ((n (length bits)) (k (bool-vector-count-population bits)))
+                    (cl-incf total n)
+                    (cl-incf done k)
+                    (push (vector k (- n k) n (if (zerop n) 100.0 (/ (* 100.0 k) n))
+                                  path) rows)))))
+         (absent (car diagnostics))
+         (errors (cadr diagnostics))
+         (progress (if (zerop total) 100.0 (/ (* 100.0 done) total)))
+         (width (max 8 (length (number-to-string total))))
+         (numbers (format "%%%dd  %%%dd  %%%dd  %%8.2f%%%%  " width width width))
+         (rule (concat (make-string (+ (* 3 width) 44) ?-) "\n"))
+         (column total-review--sort-column))
+    (setq rows (sort rows (lambda (a b)
+                            (let ((x (aref a column)) (y (aref b column)))
+                              (if (equal x y) (string< (aref a 4) (aref b 4))
+                                (funcall (if (= column 4) #'string< #'<)
+                                         (if total-review--descending y x)
+                                         (if total-review--descending x y)))))))
+    (erase-buffer)
+    (insert (propertize "Total Review\n\n" 'face 'bold)
+            "Project:   " (abbreviate-file-name root) "\n"
+            "Database:  " (abbreviate-file-name total-review-database-file) "\n\n"
+            (format "Tracked files: %d" (+ (length rows) (length absent) (length errors)))
+            (if (or absent errors) (format " (%d included in totals)" (length rows)) "")
+            "\n"
+            (format "Reviewed:      %d / %d lines (%.2f%%)\n" done total progress)
+            (format "Remaining:     %d lines\n" (- total done)))
+    (when absent (insert (format "Absent from HEAD: %d\n" (length absent))))
+    (when errors
+      (insert (propertize (format "Errors: %d (excluded from totals)\n" (length errors))
+                          'face 'warning)))
+    (insert "\n")
+    (cl-loop for label in '("Reviewed" "Pending" "Total" "Progress" "File")
+             for i from 0 do
+             (when (< i 4)
+               (insert (make-string (- (if (= i 3) 9 width) (length label)) ?\s)))
+             (insert-text-button label 'column i 'action #'total-review--sort-report
+                                 'follow-link t 'help-echo "Sort by this column")
+             (insert "  "))
+    (insert "\n" rule)
+    (pcase-dolist (`[,reviewed ,pending ,count ,percent ,path] rows)
+      (insert (format numbers reviewed pending count percent))
+      (insert-text-button (string-replace "\n" "\\n" path)
+                          'path path 'action #'total-review--visit 'follow-link t)
+      (insert "\n"))
+    (insert rule (format numbers done (- total done) total progress) "Totals\n")
+    (when absent
+      (insert "\nTracked files absent from HEAD\n")
+      (dolist (path absent) (insert "  " (string-replace "\n" "\\n" path) "\n")))
+    (when errors
+      (insert "\nErrors excluded from totals\n")
+      (dolist (problem errors) (insert "  " problem "\n")))
+    (goto-char (point-min))
+    (set-buffer-modified-p nil)))
 
 (defun total-review-report ()
-  "Show a sortable project report with totals in the mode line.
+  "Show committed review progress for this Git project.
 
-Each path is a button leading to its first unreviewed group.
-Use the standard tabulated list refresh command to update the report."
+Local edits leave the totals alone.  Choose a heading to sort,
+or a path to visit its first unreviewed group.  Use `revert-buffer'
+to refresh the report without losing the sort order."
   (interactive)
   (let ((root (total-review--root)))
     (pop-to-buffer (get-buffer-create (format "*Total Review %s*" root)))
-    (tabulated-list-mode)
-    (setq default-directory root
-          tabulated-list-format
-          `[("Path" 46 t) ("Lines" 9 ,(total-review--numeric-sort 1))
-            ("Reviewed" 10 ,(total-review--numeric-sort 2))
-            ("Unreviewed" 12 ,(total-review--numeric-sort 3))
-            ("Progress" 10 ,(total-review--numeric-sort 4))]
-          tabulated-list-entries #'total-review--report-entries)
-    (tabulated-list-init-header)
-    (tabulated-list-print)))
+    (unless (eq major-mode 'special-mode) (special-mode))
+    (setq default-directory root)
+    (setq-local revert-buffer-function #'total-review--render-report)
+    (total-review--render-report)))
 
 (provide 'total-review)
 ;;; total-review.el ends here
