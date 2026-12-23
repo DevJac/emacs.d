@@ -1,7 +1,7 @@
 ;;; total-review.el --- Review committed lines in Git projects -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 1.1
+;; Version: 1.2
 
 ;;; Commentary:
 
@@ -64,6 +64,18 @@
 An explicit `total-review-track-file' bypasses this list.
 Binary files are always excluded."
   :type '(repeat regexp))
+
+(defcustom total-review-binary-extensions
+  '("png" "jpg" "jpeg" "gif" "webp" "ico" "bmp" "tif" "tiff"
+    "pdf" "zip" "gz" "xz" "zst" "7z"
+    "so" "o" "a" "elc" "eln" "exe" "dll" "dylib" "pyc" "class"
+    "mp3" "wav" "ogg" "flac" "mp4" "mov" "woff" "woff2" "ttf" "sqlite")
+  "Extensions that identify binary files, even during single-file tracking.
+
+A filename is cheap to check before reading a large blob.  List
+extensions without the dot.  Matching ignores case.  Files that
+pass this check still have to pass the content checks."
+  :type '(repeat string))
 
 (defcustom total-review-max-file-size (* 1024 1024)
   "Largest committed file in bytes to include in bulk tracking.
@@ -263,21 +275,23 @@ says that new line three corresponds to old line two."
 
 A manual transfer compares versions of different lengths.  Divide
 the unchanged count by the longer length so both additions and
-deletions count against the percentage THRESHOLD."
+deletions count against the percentage THRESHOLD.  Return non-nil
+if the version qualifies, even if its lines were already reviewed."
   (when (or (null threshold)
             (>= (* 100 (cl-count-if #'identity line-map))
                 (* threshold (max (length old-reviewed) (length reviewed)))))
     (dotimes (i (length line-map))
       (when-let* ((line (aref line-map i)))
-        (when (aref old-reviewed (1- line)) (aset reviewed i t)))))
-  reviewed)
+        (when (aref old-reviewed (1- line)) (aset reviewed i t))))
+    t))
 
-(defun total-review--transfer-or-create-new-head-review (root path blob-id content)
+(defun total-review--transfer-or-create-new-head-review (root path blob-id content &optional preview)
   "Initialize a new HEAD review for PATH in ROOT from BLOB-ID and CONTENT.
 
 A merge can have several parents.  Try them in Git order and stop
 at the first stored review, even if every bit is clear.  Looking
-further could restore marks the reviewer deliberately cleared."
+further could restore marks the reviewer deliberately cleared.
+With PREVIEW, return the initial bits without saving them."
   (let ((reviewed (make-bool-vector (total-review--line-count content) nil))
         (history (total-review--git root "rev-list" "--parents" "-1" "HEAD")))
     (cl-loop for parent in (cdr (split-string history))
@@ -290,7 +304,7 @@ further could restore marks the reviewer deliberately cleared."
                (total-review--transfer previous
                                        (total-review--line-map old-content content)
                                        reviewed)))
-    (total-review--put root path blob-id reviewed)))
+    (if preview reviewed (total-review--put root path blob-id reviewed))))
 
 (defun total-review--head-review (root path blob-id &optional content)
   "Read or initialize BLOB-ID for tracked PATH in ROOT.
@@ -331,22 +345,39 @@ percentage.  Historical reviews can restore manually cleared bits."
   (interactive (list (when current-prefix-arg (read-number "Similarity (%): " 80))))
   (setq threshold (or threshold 80))
   (unless (<= 0 threshold 100) (user-error "Expected 0 to 100"))
-  (pcase-let* ((view (or (total-review--view) (user-error "No tracked HEAD file")))
-               (`(,root ,path ,blob-id ,reviewed ,_) view)
-               (content (total-review--content root blob-id))
-               (before (bool-vector-count-population reviewed)))
+  (unless buffer-file-name (user-error "Visit a tracked file first"))
+  (let* ((root (total-review--root))
+         (path (file-relative-name buffer-file-name root))
+         (id (or (and (total-review--tracked-p root path)
+                      (cdr (assoc path (total-review--tree root "HEAD" path))))
+                 (user-error "No tracked HEAD file")))
+         (content (total-review--content root id))
+         (saved (total-review--get root path id content))
+         (bits (if saved (copy-sequence saved)
+                 (total-review--transfer-or-create-new-head-review root path id content t)))
+         (before (bool-vector-count-population bits))
+         (similar 0))
     (dolist (row (sqlite-select (total-review--db)
                                 "SELECT blob_id FROM reviews
                                  WHERE root=? AND path=? AND blob_id<>?"
-                                (list root path blob-id)))
+                                (list root path id)))
       (when-let* ((old-content (ignore-errors (total-review--content root (car row)))))
-        (total-review--transfer (total-review--get root path (car row) old-content)
-                                (total-review--line-map old-content content)
-                                reviewed threshold)))
-    (total-review--put root path blob-id reviewed)
-    (total-review--sync root path view)
-    (message "Restored %d reviewed lines"
-             (- (bool-vector-count-population reviewed) before))))
+        (when (total-review--transfer (total-review--get root path (car row) old-content)
+                                      (total-review--line-map old-content content)
+                                      bits threshold)
+          (cl-incf similar))))
+    (let ((added (- (bool-vector-count-population bits) before)))
+      (cond
+       ((zerop added) (message "No additional reviewed lines to recover"))
+       ((y-or-n-p (format "Recover %d reviewed line(s) from %d similar version(s) of %s? "
+                          added similar path))
+        (unless (and (equal id (cdr (assoc path (total-review--tree root "HEAD" path))))
+                     (total-review--tracked-p root path)
+                     (equal saved (total-review--get root path id)))
+          (user-error "Review changed during confirmation.  Please try again"))
+        (total-review--put root path id bits)
+        (total-review--sync root path)
+        (message "Restored %d reviewed lines" added))))))
 
 ;;; Display and commands
 
@@ -593,9 +624,8 @@ still has to look like text."
            (cl-some (lambda (pattern) (string-match-p pattern path))
                     total-review-excluded-patterns))
       "Excluded by pattern")
-     ((string-match-p (rx "." (or "png" "jpg" "jpeg" "gif" "webp" "pdf" "zip"
-                                  "gz" "woff" "woff2" "ttf" "mp3" "mp4" "wav"
-                                  "elc" "so" "o") string-end) path)
+     ((member-ignore-case (or (file-name-extension path) "")
+                          total-review-binary-extensions)
       "Binary extension")
      ((string-match-p
        "\0\\(?:binary\0set\\|diff\0unset\\)\0"
@@ -626,34 +656,52 @@ Without PATHS, consider every regular file in HEAD.  EXPLICIT means
 the user picked one file.  PREVIEW runs the same checks without
 adding any files."
   (let ((sizes (make-hash-table :test #'equal))
-        (count 0) skipped)
-    (with-sqlite-transaction (total-review--db)
-      (pcase-dolist (`(,path . ,id) (total-review--tree root "HEAD" nil sizes))
-        (when (and (or (null paths) (member path paths))
-                   (not (total-review--tracked-p root path)))
+        (existing 0) pending skipped)
+    ;; Count first so the question describes exactly what will change.
+    ;;
+    ;; Each new file needs only a path, a blob ID and a line count.
+    ;; Keep those three values until the user answers, then open the
+    ;; write transaction.  No file needs a second inspection.
+    (pcase-dolist (`(,path . ,id) (total-review--tree root "HEAD" nil sizes))
+      (when (or (null paths) (member path paths))
+        (if (total-review--tracked-p root path)
+            (cl-incf existing)
           (let ((result (total-review--inspect root path id (gethash path sizes) explicit)))
-            (cond ((stringp result)
-                   (when explicit (user-error "%s: %s" path result))
-                   (push (cons path result) skipped))
-                  ((not preview)
-                   (total-review--put root path id (make-bool-vector result nil))
-                   (cl-incf count)))))))
+            (cond ((numberp result) (push (list path id result) pending))
+                  (explicit (user-error "%s: %s" path result))
+                  (t (push (cons path result) skipped)))))))
     (unless preview
-      (total-review--sync root)
-      (message "Added %d files, skipped %d" count (length skipped)))
+      (cond
+       ((null pending)
+        (message "No new files to track (%d already tracked, %d skipped)"
+                 existing (length skipped)))
+       ((or explicit
+            (y-or-n-p
+             (format "Track %d new file(s) in %s? (%d already tracked, %d skipped) "
+                     (length pending) (abbreviate-file-name root) existing (length skipped))))
+        (with-sqlite-transaction (total-review--db)
+          (pcase-dolist (`(,path ,id ,count) pending)
+            (unless (total-review--tracked-p root path)
+              (total-review--put root path id (make-bool-vector count nil)))))
+        (total-review--sync root)
+        (message "Added %d files, %d already tracked, %d skipped"
+                 (length pending) existing (length skipped)))))
     (nreverse skipped)))
 
+(defun total-review--show-skipped (skipped)
+  "Display SKIPPED paths and the reason each was excluded."
+  (with-output-to-temp-buffer "*Total Review exclusions*"
+    (unless skipped (princ "No regular files excluded.\n"))
+    (pcase-dolist (`(,path . ,reason) skipped)
+      (princ (format "%s  —  %s\n" path reason)))))
+
 (defun total-review-list-skipped-project-files ()
-  "Explain which untracked regular files in HEAD bulk tracking would skip.
+  "Show which regular files in HEAD bulk tracking would skip.
 
 Run this again after changing the size limit or exclusion patterns.
 The listing leaves review data alone."
   (interactive)
-  (let ((skipped (total-review--track (total-review--root) nil nil t)))
-    (with-output-to-temp-buffer "*Total Review exclusions*"
-      (unless skipped (princ "No regular files excluded.\n"))
-      (pcase-dolist (`(,path . ,reason) skipped)
-        (princ (format "%s  —  %s\n" path reason))))))
+  (total-review--show-skipped (total-review--track (total-review--root) nil nil t)))
 
 (defun total-review-track-project ()
   "Track the reviewable files currently in HEAD.
@@ -661,7 +709,8 @@ The listing leaves review data alone."
 The set of paths grows only when you ask.  Run this command again
 to pick up new files.  Existing reviews are preserved."
   (interactive)
-  (total-review--track (total-review--root)))
+  (when-let* ((skipped (total-review--track (total-review--root))))
+    (total-review--show-skipped skipped)))
 
 (defun total-review--dired-paths (root)
   "Return Dired's selected filenames as paths relative to ROOT."
@@ -701,21 +750,39 @@ so a later history transfer cannot resurrect old marks.  SCOPE is
 t for one path, `dired' for selected paths or nil for the project."
   (let* ((root (total-review--root))
          (action (if delete "Untrack" "Reset"))
-         (paths (pcase scope
-                  ('dired (total-review--dired-paths root))
-                  ('t (list (total-review--read-path
-                             root (concat action ": ") (total-review--paths root))))))
-         (sql (concat (if delete "DELETE FROM reviews"
-                        "UPDATE reviews SET reviewed=zeroblob(length(reviewed))")
-                      " WHERE root=?" (when scope " AND path=?"))))
-    (when (or (eq scope t)
-              (yes-or-no-p (if scope (format "%s %d selected paths? " action (length paths))
-                             (format "%s all reviews in %s? " action root))))
+         (tracked (total-review--paths root))
+         (selected (pcase scope
+                     ('dired (cl-intersection tracked (total-review--dired-paths root)
+                                              :test #'equal))
+                     ('t (when tracked
+                           (list (total-review--read-path root (concat action ": ") tracked))))
+                     (_ tracked)))
+         ;; A reset has work to do only if some version has a set bit.
+         ;;
+         ;; An empty review still tracks the path, so always include
+         ;; it when the user wants to remove tracking altogether.
+         (paths (if delete selected
+                  (cl-intersection
+                   selected
+                   (mapcar #'car (sqlite-select
+                                  (total-review--db)
+                                  "SELECT DISTINCT path FROM reviews WHERE root=?
+                                   AND reviewed<>zeroblob(length(reviewed))" (list root)))
+                   :test #'equal)))
+         (target (if (eq scope t) (car paths)
+                   (format "%d file(s) in %s" (length paths) (abbreviate-file-name root)))))
+    (cond
+     ((null paths) (message "Nothing to %s" (downcase action)))
+     ((yes-or-no-p (format (if delete "Untrack %s and erase all review history? "
+                             "Reset all review history for %s? ") target))
       (with-sqlite-transaction (total-review--db)
-        (if scope
-            (dolist (path paths) (sqlite-execute (total-review--db) sql (list root path)))
-          (sqlite-execute (total-review--db) sql (list root))))
-      (total-review--sync root (and (eq scope t) (car paths))))))
+        (dolist (path paths)
+          (sqlite-execute (total-review--db)
+                          (if delete "DELETE FROM reviews WHERE root=? AND path=?"
+                            "UPDATE reviews SET reviewed=zeroblob(length(reviewed))
+                             WHERE root=? AND path=?")
+                          (list root path))))
+      (total-review--sync root (and (eq scope t) (car paths)))))))
 
 (defun total-review-reset-dired ()
   "Clear all versions of selected files in Dired and keep tracking them."
