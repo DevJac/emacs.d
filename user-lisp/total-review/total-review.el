@@ -1,30 +1,42 @@
-;;; total-review.el --- Review committed lines in Git projects -*- lexical-binding: t; -*-
+;;; total-review.el --- Total Reviews instead of total rewrites -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
 ;; Version: 1.3
 
 ;;; Commentary:
 
-;; A review can take longer than the code stays the same.
+;; I used to rewrite projects just to get reacquainted with them.
+;; Now I do total reviews instead of total rewrites.
 ;;
-;; Suppose you reviewed lines 1 through 20 yesterday.  Today someone
-;; inserted a line at the top.  Lines 2 through 21 are still familiar.
-;; Total Review uses Git to find those lines and SQLite to remember them.
+;; To start, track files with with `total-review-track-project' or
+;; `total-review-track-file'.
 ;;
-;; Start with M-x total-review-track-project or M-x total-review-track-file.
+;; Enable `total-review-mode' to highlight unreviewed lines. Use
+;; `total-review-mark-reviewed' to mark lines as reviewed.
 ;;
-;; Tracking selects paths once.  Enable global-total-review-mode to see
-;; what remains.  Use total-review-mark-reviewed on a line or region.
-;; Try total-review-random-project when you have no particular starting
-;; point in mind.  Use total-review-report for a project overview.
+;; Use `total-review-report' to see review progress.
 ;;
-;; Reviews belong to committed versions.
+;; Only files committed to Git can be reviewed. Review progress is
+;; stored per blob (a specific version of a file's contents), and only
+;; unchanged committed lines can be marked as reviewed.
 ;;
-;; You can keep editing as you review.  A local change has no matching
-;; line in HEAD, so it gets no underline and marking skips it.  Once you
-;; commit, it becomes a new line to review.
+;; total-review never modifies the files being reviewed. All
+;; persistent review data is stored in `total-review-database-file'.
 ;;
-;; Requires Emacs 29.1 or newer with SQLite, Git and local UTF-8 files.
+;; Overview of select functions (minus their total-review- prefix):
+;;
+;; mode - Highlight lines that have not been marked as reviewed
+;; mark-reviewed - Mark a line as reviewed
+;; mark-unreviewed - Mark a line as needing review
+;; transfer-history - Transfer reviewed lines from similar historical Git versions
+;; track - Track review progress of the file
+;; track-project - Track all files in the project
+;; untrack-file - Erase the file’s review data and leave it untracked
+;; report - See a report of tracked files and their reviewed lines
+;; random-project - Go to a random unreviewed line in the project
+;; *-dired - dired functions apply to files marked in dired
+;; reset-file - Reset review history for selected files, preserving tracking
+;; reset-project - Reset all review data and tracking for the project
 
 ;;; Code:
 
@@ -36,7 +48,7 @@
 (require 'button)
 
 ;;; Naming conventions
-;;
+
 ;; Projects and files
 ;;
 ;; A single file has several names here.  Git and SQLite use a path
