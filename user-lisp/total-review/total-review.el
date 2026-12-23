@@ -31,12 +31,12 @@
 ;; transfer-history - Transfer reviewed lines from similar historical Git versions
 ;; track - Track review progress of the file
 ;; track-project - Track all files in the project
-;; untrack-file - Erase the file’s review data and leave it untracked
+;; untrack-file - Erase the file’s review data and stop tracking it
 ;; report - See a report of tracked files and their reviewed lines
 ;; random-project - Go to a random unreviewed line in the project
+;; reset-file - Reset review history for selected files, keep tracking
+;; reset-project - Reset all review data for the project, keep tracking
 ;; *-dired - dired functions apply to files marked in dired
-;; reset-file - Reset review history for selected files, preserving tracking
-;; reset-project - Reset all review data and tracking for the project
 
 ;;; Code:
 
