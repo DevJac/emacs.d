@@ -1,7 +1,7 @@
 ;;; total-review.el --- Total Reviews instead of total rewrites -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 1.4
+;; Version: 1.4.1
 
 ;;; Commentary:
 
@@ -536,38 +536,31 @@ one of them, but the displayed background reflects all of them."
 (defun total-review--draw (view)
   "Underline pending lines in VIEW and return the start of each group.
 
-An empty line has no text to underline.  Give it one display
-space and keep the regular face overlay off its newline.  The
-whole run still counts as one group for navigation."
+An empty line still has a newline character.  Include it in the
+same overlay as the surrounding unreviewed lines so the underline
+and the region background apply to the same buffer text."
   (total-review--cancel)
   (total-review--clear)
   (when view
     (pcase-let ((`(,_ ,_ ,_ ,reviewed ,line-map) view)
                 (face (or total-review-unreviewed-face 'total-review-auto-unreviewed))
-                (starts nil) (beg nil) (in-group nil))
+                (starts nil) (beg nil))
       (save-excursion
         (save-restriction
           (widen)
           (goto-char (point-min))
+          ;; One extra iteration closes a group that reaches the end.
           (dotimes (i (1+ (length line-map)))
-            (let* ((line (and (< i (length line-map)) (aref line-map i)))
-                   (pending (and line (not (aref reviewed (1- line))))))
-              (when (and pending (not in-group)) (push (point) starts))
-              (setq in-group pending)
-              (when (and beg (or (not pending) (eolp)))
-                (let ((overlay (make-overlay beg (point))))
-                  (overlay-put overlay 'total-review t)
-                  (overlay-put overlay 'face face))
-                (setq beg nil))
-              (when pending
-                (if (eolp)
-                    (let ((overlay (make-overlay (point) (1+ (point)))))
-                      (overlay-put overlay 'total-review t)
-                      ;; Point is on the newline.  Show the cursor on
-                      ;; the space that represents it in column zero.
-                      (overlay-put overlay 'before-string
-                                   (propertize " " 'face face 'cursor t)))
-                  (unless beg (setq beg (point))))))
+            (let ((line (and (< i (length line-map)) (aref line-map i))))
+              (if (and line (not (aref reviewed (1- line))))
+                  (unless beg
+                    (setq beg (point))
+                    (push beg starts))
+                (when beg
+                  (let ((overlay (make-overlay beg (point))))
+                    (overlay-put overlay 'total-review t)
+                    (overlay-put overlay 'face face))
+                  (setq beg nil))))
             (forward-line 1))))
       (nreverse starts))))
 
