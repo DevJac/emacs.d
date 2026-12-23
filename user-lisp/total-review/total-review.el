@@ -1,7 +1,7 @@
 ;;; total-review.el --- Total Reviews instead of total rewrites -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 1.3
+;; Version: 1.4
 
 ;;; Commentary:
 
@@ -42,6 +42,7 @@
 
 (require 'cl-lib)
 (require 'color)
+(require 'crm)
 (require 'dired)
 (require 'sqlite)
 (require 'subr-x)
@@ -535,34 +536,38 @@ one of them, but the displayed background reflects all of them."
 (defun total-review--draw (view)
   "Underline pending lines in VIEW and return the start of each group.
 
-Each run of unreviewed lines shares a face overlay.  An empty
-line has no glyph to underline, so display one extra space there
-without changing the text or splitting the navigation group."
+An empty line has no text to underline.  Give it one display
+space and keep the regular face overlay off its newline.  The
+whole run still counts as one group for navigation."
   (total-review--cancel)
   (total-review--clear)
   (when view
     (pcase-let ((`(,_ ,_ ,_ ,reviewed ,line-map) view)
                 (face (or total-review-unreviewed-face 'total-review-auto-unreviewed))
-                (starts nil) (beg nil))
+                (starts nil) (beg nil) (in-group nil))
       (save-excursion
         (save-restriction
           (widen)
           (goto-char (point-min))
           (dotimes (i (1+ (length line-map)))
-            (let ((line (and (< i (length line-map)) (aref line-map i))))
-              (if (and line (not (aref reviewed (1- line))))
-                  (progn
-                    (unless beg (push (setq beg (point)) starts))
-                    (when (eolp)
-                      (let ((overlay (make-overlay (point) (1+ (point)))))
-                        (overlay-put overlay 'total-review t)
-                        (overlay-put overlay 'before-string
-                                     (propertize " " 'face face)))))
-                (when beg
-                  (let ((overlay (make-overlay beg (point))))
-                    (overlay-put overlay 'total-review t)
-                    (overlay-put overlay 'face face))
-                  (setq beg nil))))
+            (let* ((line (and (< i (length line-map)) (aref line-map i)))
+                   (pending (and line (not (aref reviewed (1- line))))))
+              (when (and pending (not in-group)) (push (point) starts))
+              (setq in-group pending)
+              (when (and beg (or (not pending) (eolp)))
+                (let ((overlay (make-overlay beg (point))))
+                  (overlay-put overlay 'total-review t)
+                  (overlay-put overlay 'face face))
+                (setq beg nil))
+              (when pending
+                (if (eolp)
+                    (let ((overlay (make-overlay (point) (1+ (point)))))
+                      (overlay-put overlay 'total-review t)
+                      ;; Point is on the newline.  Show the cursor on
+                      ;; the space that represents it in column zero.
+                      (overlay-put overlay 'before-string
+                                   (propertize " " 'face face 'cursor t)))
+                  (unless beg (setq beg (point))))))
             (forward-line 1))))
       (nreverse starts))))
 
@@ -849,8 +854,12 @@ to pick up new files.  Existing reviews are preserved."
   (let ((root (total-review--root)))
     (total-review--track root (total-review--dired-paths root))))
 
-(defun total-review--read-path (root prompt paths)
-  "Read one of PATHS in ROOT with PROMPT, defaulting to the visited path."
+(defun total-review--read-path (root prompt paths &optional multiple)
+  "Read one of PATHS in ROOT with PROMPT, defaulting to the visited path.
+
+With MULTIPLE, return a list of distinct paths.  A path can contain
+commas, so check that the completion separator won't split any of
+the candidates before asking for a selection."
   (unless paths (user-error "No candidate files"))
   (let* ((path (and buffer-file-name (file-relative-name buffer-file-name root)))
          (completion-extra-properties
@@ -858,7 +867,20 @@ to pick up new files.  Existing reviews are preserved."
                 (lambda (candidate)
                   (unless (file-exists-p (expand-file-name candidate root))
                     " (missing)")))))
-    (completing-read prompt paths nil t nil nil (and (member path paths) path))))
+    (let ((default (and (member path paths) path)))
+      (if (not multiple)
+          (completing-read prompt paths nil t nil nil default)
+        (let ((crm-separator crm-separator))
+          (when (cl-some (lambda (name) (string-match-p crm-separator name)) paths)
+            (let ((separator
+                   (cl-find-if (lambda (sep)
+                                 (not (cl-some (lambda (name) (string-search sep name))
+                                               paths)))
+                               '("|" ";" ":" "#" "@" "~" "^" "!" "·"))))
+              (unless separator (user-error "No unused separator.  Select one file at a time"))
+              (setq crm-separator (regexp-quote separator)
+                    prompt (format "%s(separate with %s) " prompt separator))))
+          (delete-dups (completing-read-multiple prompt paths nil t nil nil default)))))))
 
 (defun total-review-track-file ()
   "Track a committed text file even if excluded from bulk tracking."
@@ -873,13 +895,16 @@ to pick up new files.  Existing reviews are preserved."
 
 A path can have reviews on several branches.  Clear every version
 so a later history transfer cannot resurrect old marks.  SCOPE is
-t for one path, `dired' for selected paths or nil for the project."
+t for one path, `multiple' for names chosen together, `dired' for
+marked files or nil for the project."
   (let* ((root (total-review--root))
          (action (if delete "Untrack" "Reset"))
          (tracked (total-review--paths root))
          (selected (pcase scope
                      ('dired (cl-intersection tracked (total-review--dired-paths root)
                                               :test #'equal))
+                     ('multiple (when tracked
+                                  (total-review--read-path root (concat action ": ") tracked t)))
                      ('t (when tracked
                            (list (total-review--read-path root (concat action ": ") tracked))))
                      (_ tracked)))
@@ -895,7 +920,7 @@ t for one path, `dired' for selected paths or nil for the project."
                                   "SELECT DISTINCT path FROM reviews WHERE root=?
                                    AND reviewed<>zeroblob(length(reviewed))" (list root)))
                    :test #'equal)))
-         (target (if (eq scope t) (car paths)
+         (target (if (and (memq scope '(t multiple)) (length= paths 1)) (car paths)
                    (format "%d file(s) in %s" (length paths) (abbreviate-file-name root)))))
     (cond
      ((null paths) (message "Nothing to %s" (downcase action)))
@@ -908,7 +933,7 @@ t for one path, `dired' for selected paths or nil for the project."
                             "UPDATE reviews SET reviewed=zeroblob(length(reviewed))
                              WHERE root=? AND path=?")
                           (list root path))))
-      (total-review--sync root (and (eq scope t) (car paths)))))))
+      (total-review--sync root (and (length= paths 1) (car paths)))))))
 
 (defun total-review-reset-dired ()
   "Clear all versions of selected files in Dired and keep tracking them."
@@ -920,15 +945,21 @@ t for one path, `dired' for selected paths or nil for the project."
   (interactive)
   (total-review--forget t 'dired))
 
-(defun total-review-reset-file ()
-  "Clear progress for a tracked path, even if missing."
-  (interactive)
-  (total-review--forget nil t))
+(defun total-review-reset-file (&optional multiple)
+  "Clear progress for a tracked path, even if missing.
 
-(defun total-review-untrack-file ()
-  "Remove a tracked path and its history, even if missing."
-  (interactive)
-  (total-review--forget t t))
+With a prefix argument MULTIPLE, select several tracked paths by
+name and confirm the whole selection once."
+  (interactive "P")
+  (total-review--forget nil (if multiple 'multiple t)))
+
+(defun total-review-untrack-file (&optional multiple)
+  "Remove a tracked path and its history, even if missing.
+
+With a prefix argument MULTIPLE, select several tracked paths by
+name and confirm the whole selection once."
+  (interactive "P")
+  (total-review--forget t (if multiple 'multiple t)))
 
 (defun total-review-reset-project ()
   "Clear progress across all versions and keep tracking the same paths."
