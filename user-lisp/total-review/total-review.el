@@ -1,14 +1,14 @@
 ;;; total-review.el --- Total Reviews instead of total rewrites -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 1.4.1
+;; Version: 1.4.2
 
 ;;; Commentary:
 
 ;; I used to rewrite projects just to get reacquainted with them.
 ;; Now I do total reviews instead of total rewrites.
 ;;
-;; To start, track files with with `total-review-track-project' or
+;; To start, track files with `total-review-track-project' or
 ;; `total-review-track-file'.
 ;;
 ;; Enable `total-review-mode' to highlight unreviewed lines. Use
@@ -29,7 +29,7 @@
 ;; mark-reviewed - Mark a line as reviewed
 ;; mark-unreviewed - Mark a line as needing review
 ;; transfer-history - Transfer reviewed lines from similar historical Git versions
-;; track - Track review progress of the file
+;; track-file - Track review progress of the file
 ;; track-project - Track all files in the project
 ;; untrack-file - Erase the file’s review data and stop tracking it
 ;; report - See a report of tracked files and their reviewed lines
@@ -52,128 +52,108 @@
 
 ;; Projects and files
 ;;
-;; A single file has several names here.  Git and SQLite use a path
-;; relative to the project root.  Emacs can visit the same file by
-;; its absolute filename.
+;; A file can have two names here.  The relative path makes sense
+;; together with a root.  The absolute filename stands on its own.
 ;;
 ;; root
-;;   Absolute directory name of the Git working tree, as a string
-;;   with a trailing slash.  This identifies the project in SQLite.
+;;   String containing the absolute directory name of a Git working
+;;   tree, including the trailing slash.
 ;;   Example: "/home/devin/projects/riftlike/"
 ;;
-;; path
-;;   File name relative to root, as a string.
+;; relative-path
+;;   String containing a path relative to root, without a leading slash.
 ;;   Example: "src/player.gd"
 ;;
 ;; filename
-;;   Absolute file name, as a string.
+;;   String containing an absolute file name.
 ;;   Example: "/home/devin/projects/riftlike/src/player.gd"
+;;   (total-review--filename root relative-path) returns this string
+;;   for the two examples above.
 ;;
 ;; directory
-;;   Absolute name of the temporary directory used for a diff.
-;;   The string need not end in a slash.
+;;   String containing an absolute directory path.  It may end
+;;   with a slash.
+;;   Example: "/home/devin/projects/riftlike/src"
 ;;
-;; Git and file contents
+;; Git and text
 ;;
 ;; revision
-;;   String naming a commit.  Git accepts a name such as "HEAD"
-;;   or a commit ID here.
+;;   String identifying a Git revision by name or object ID.
+;;   Examples: "HEAD", "main", "HEAD^"
 ;;
-;; parent
-;;   Full commit ID of an immediate parent of HEAD, as a string.
-;;   A merge can have more than one parent.
+;; commit-id
+;;   String containing a full Git commit object ID.
 ;;
-;; blob-id, id
-;;   Full Git object ID of a committed file's contents, as a string.
-;;   Two commits can have the same blob ID for a path if the file
-;;   didn't change between them.
+;; blob-id
+;;   String containing the full Git object ID of committed file
+;;   contents.  Two files with identical contents share a blob ID.
 ;;
 ;; content
-;;   String containing the text of a file or blob.  When comparing
-;;   two versions, old-content and new-content name the two strings.
-;;
-;; working
-;;   Text used to find a line we can visit.  Take it from the
-;;   visiting buffer, including unsaved edits, or read it from disk
-;;   if the file has no visiting buffer.
+;;   String containing the text of a file, buffer or blob.
 ;;
 ;; Database
 ;;
-;; total-review--db
-;;   Open SQLite connection object, or nil before opening it.
+;; db
+;;   An open SQLite connection object, or nil if none is open.
 ;;
-;; total-review--db-filename
-;;   Absolute filename of the database opened by total-review--db.
-;;   The user can change total-review-database-file while the old
-;;   connection is still open.
+;; db-filename
+;;   String containing the absolute file name of a SQLite database.
 ;;
 ;; row
-;;   One result row from SQLite.  Its elements correspond to the
-;;   columns selected by the query.
-;;
-;; packed
-;;   Byte string containing the review bits stored in a SQLite BLOB.
-;;   The first line occupies the high bit of the first byte.  The
-;;   line_count column tells us where the meaningful bits end.
+;;   List of values in one SQLite result row, in query column order.
 ;;
 ;; Review data
 ;;
-;; reviewed, bits
+;; reviewed
 ;;   Bool-vector with one bit per committed line.  A set bit means
-;;   the line has been reviewed.  See below for the separate use
-;;   of reviewed when printing a report row.
+;;   the line has been reviewed.  An absent review is nil, distinct
+;;   from a vector with every bit clear.
 ;;
-;; previous, saved
-;;   Review vectors retrieved from SQLite, or nil if absent.
-;;   Automatic transfer looks for a parent's previous review.
-;;   Manual transfer starts with the review saved for HEAD.
+;; packed-reviewed
+;;   Unibyte string containing the serialized review bits.
 ;;
 ;; line
-;;   One-based line number.  Line 1 has its review bit at index 0.
+;;   One-based line number.  The first line is line 1.
 ;;
 ;; index
-;;   Zero-based position.  During random selection it starts as an
-;;   offset among all pending lines and becomes an offset within
-;;   the chosen file.
+;;   Zero-based offset in a sequence.  Line 1 has its bit at index 0.
 ;;
 ;; line-map
-;;   Vector indexed by new line number minus one.  Each entry is
-;;   the corresponding old line number, or nil for a changed or
-;;   inserted line.  For example, [1 nil 2] maps new line 3 to
-;;   old line 2.
+;;   Vector of old line numbers indexed by new line number minus one.
+;;   A nil entry means the line is new or changed.
+;;   Example: [1 nil 2] maps new line 3 to old line 2.
 ;;
 ;; view
-;;   List of (ROOT PATH BLOB-ID REVIEWED LINE-MAP) for one command.
-;;   REVIEWED belongs to HEAD.  LINE-MAP tells us which bit, if any,
-;;   belongs to each line of the current buffer.
+;;   List of (ROOT RELATIVE-PATH BLOB-ID REVIEWED LINE-MAP).
+;;   The review describes the committed file.  The map relates
+;;   buffer lines to lines in that version.
+;;
+;; report-row
+;;   Vector of [REVIEWED-COUNT PENDING-COUNT LINE-COUNT PERCENT
+;;   RELATIVE-PATH].  The counts are integers and percent is a float.
 ;;
 ;; Emacs
 ;;
 ;; buffer
-;;   An Emacs buffer object.  Looking up a visiting buffer can
-;;   return nil if the file isn't open.
+;;   An Emacs buffer object, or nil if no buffer was found.
 ;;
 ;; beg, end, pos
-;;   Buffer positions when working with Emacs text.  In the check
-;;   for long lines, start and end are offsets into a string instead.
+;;   Positions between characters in an Emacs buffer.
 ;;
 ;; overlay
-;;   An Emacs overlay object used to display unreviewed text.
+;;   An Emacs overlay object.
 ;;
-;; Project report
+;; Qualifiers
 ;;
-;; rows
-;;   List of vectors, one per file included in the totals.  Each
-;;   vector holds [REVIEWED PENDING COUNT PERCENT PATH].
+;; A prefix narrows the meaning of a name without changing its type.
+;; For example, temp-directory is a directory, parent-commit-id is
+;; a commit ID, and old-content and working-content are both text.
 ;;
-;; reviewed, pending, count
-;;   Integer counts of reviewed, unreviewed and total committed
-;;   lines in a report row.  While building the row, k is the
-;;   reviewed count and n is the total.
+;; A plural name denotes a collection.  For example, relative-paths
+;; is a list of strings and report-rows is a list of vectors.
 ;;
-;; done, total
-;;   Project-wide counts of reviewed and committed lines in the
-;;   report.  In random selection, total counts pending candidates.
+;; A name ending in -count denotes an integer.  For example,
+;; reviewed-count is the number of set bits in reviewed.
 
 (defgroup total-review nil
   "Review committed lines in Git projects."
@@ -243,35 +223,35 @@ With nil, derive an underline from the default background color."
         PRIMARY KEY(root, path, blob_id))"))
   total-review--db)
 
-(defun total-review--paths (root)
+(defun total-review--relative-paths (root)
   "Return all tracked paths in ROOT, including missing ones."
   (mapcar #'car (sqlite-select (total-review--db)
                                "SELECT DISTINCT path FROM reviews WHERE root=?"
                                (list root))))
 
-(defun total-review--tracked-p (root path)
-  "Return non-nil if ROOT and PATH have any stored version."
+(defun total-review--tracked-p (root relative-path)
+  "Return non-nil if ROOT and RELATIVE-PATH have any stored version."
   (sqlite-select (total-review--db)
                  "SELECT 1 FROM reviews WHERE root=? AND path=? LIMIT 1"
-                 (list root path)))
+                 (list root relative-path)))
 
-(defun total-review--put (root path blob-id reviewed)
-  "Save REVIEWED for BLOB-ID at PATH in ROOT.
+(defun total-review--put (root relative-path blob-id reviewed)
+  "Save REVIEWED for BLOB-ID at RELATIVE-PATH in ROOT.
 
 Each byte holds eight lines, starting with the high bit.  The line
 count tells us how many bits to use in the last byte."
-  (let ((packed (make-string (/ (+ 7 (length reviewed)) 8) 0)))
+  (let ((packed-reviewed (make-string (/ (+ 7 (length reviewed)) 8) 0)))
     (dotimes (i (length reviewed))
       (when (aref reviewed i)
         (let ((j (/ i 8)))
-          (aset packed j (logior (aref packed j) (ash 128 (- (% i 8))))))))
+          (aset packed-reviewed j (logior (aref packed-reviewed j) (ash 128 (- (% i 8))))))))
     (sqlite-execute (total-review--db)
                     "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,CAST(? AS BLOB))"
-                    (list root path blob-id (length reviewed) packed)))
+                    (list root relative-path blob-id (length reviewed) packed-reviewed)))
   reviewed)
 
-(defun total-review--get (root path blob-id &optional content)
-  "Return the review for ROOT, PATH and BLOB-ID, or nil if absent.
+(defun total-review--get (root relative-path blob-id &optional content)
+  "Return the review for ROOT, RELATIVE-PATH and BLOB-ID, or nil if absent.
 
 A byte can hold up to eight lines.  Check the byte count before
 unpacking.  When CONTENT is available, check the exact line count too."
@@ -279,29 +259,29 @@ unpacking.  When CONTENT is available, check the exact line count too."
                          (total-review--db)
                          "SELECT line_count, reviewed FROM reviews
                           WHERE root=? AND path=? AND blob_id=?"
-                         (list root path blob-id)))))
+                         (list root relative-path blob-id)))))
     (unless (and (natnump (car row)) (stringp (cadr row))
                  (= (length (cadr row)) (/ (+ 7 (car row)) 8))
                  (or (null content) (= (car row) (total-review--line-count content))))
-      (error "Inconsistent review data for %s at %s" path blob-id))
+      (error "Inconsistent review data for %s at %s" relative-path blob-id))
     (let ((reviewed (make-bool-vector (car row) nil))
-          (packed (cadr row)))
+          (packed-reviewed (cadr row)))
       (dotimes (i (length reviewed))
         (aset reviewed i (> (logand (ash 128 (- (% i 8)))
-                                    (aref packed (/ i 8))) 0)))
+                                    (aref packed-reviewed (/ i 8))) 0)))
       reviewed)))
 
 ;;; Committed files
 
-(defun total-review--git (root &rest args)
-  "Run Git with ARGS in ROOT and return its output as UTF-8 text."
-  (let ((default-directory root)
+(defun total-review--git (directory &rest args)
+  "Run Git with ARGS in DIRECTORY and return its output as UTF-8 text."
+  (let ((default-directory directory)
         (coding-system-for-read 'utf-8-unix)
         (coding-system-for-write 'utf-8-unix))
     (with-temp-buffer
       (unless (equal 0 (apply #'process-file "git" nil '(t nil) nil
                               "--literal-pathspecs" args))
-        (error "Git %s failed in %s" (car args) root))
+        (error "Git %s failed in %s" (car args) directory))
       (buffer-string))))
 
 (defun total-review--root ()
@@ -311,21 +291,33 @@ unpacking.  When CONTENT is available, check the exact line count too."
    (string-remove-suffix "\n" (total-review--git default-directory
                                                  "rev-parse" "--show-toplevel"))))
 
-(defun total-review--tree (root revision &optional path sizes)
-  "List regular files in ROOT at REVISION as (path . blob-id) pairs.
+(defun total-review--filename (root relative-path)
+  "Return the absolute filename of RELATIVE-PATH under ROOT.
+
+Git allows a directory named ~.  Prefix the path with ./ so
+Emacs treats a leading tilde as part of the name."
+  (expand-file-name (concat "./" relative-path) root))
+
+(defun total-review--tree (root revision &optional relative-path sizes)
+  "List regular files in ROOT at REVISION as (relative-path . blob-id) pairs.
 
 A path can contain spaces, tabs and even newlines.  Git's NUL
-separator keeps the name intact.  PATH restricts the listing.
+separator keeps the name intact.  RELATIVE-PATH restricts the listing.
 Supply a SIZES hash table to record byte counts by path."
   (cl-loop for entry in (split-string
                          (apply #'total-review--git root "ls-tree"
                                 (if sizes "-rzl" "-rz") revision "--"
-                                (and path (list path))) "\0" t)
+                                (and relative-path (list relative-path))) "\0" t)
            when (string-match (rx bos "100" (+ digit) " blob " (group (+ xdigit))
                                   (opt (+ " ") (group (+ digit))) "\t") entry)
-           collect (let ((name (substring entry (match-end 0))))
-                     (when sizes (puthash name (string-to-number (match-string 2 entry)) sizes))
-                     (cons name (match-string 1 entry)))))
+           collect (let ((entry-relative-path (substring entry (match-end 0))))
+                     (when sizes
+                       (puthash entry-relative-path (string-to-number (match-string 2 entry)) sizes))
+                     (cons entry-relative-path (match-string 1 entry)))))
+
+(defun total-review--blob-id (root relative-path revision)
+  "Return the blob ID for RELATIVE-PATH in ROOT at REVISION, if present."
+  (cdr (assoc relative-path (total-review--tree root revision relative-path))))
 
 (defun total-review--content (root blob-id)
   "Read BLOB-ID in ROOT, matching Emacs's usual CRLF decoding."
@@ -344,14 +336,14 @@ Supply a SIZES hash table to record byte counts by path."
 An insertion shifts the lines that follow it.  For example, adding
 a line between two existing lines gives [1 nil 2].  The last entry
 says that new line three corresponds to old line two."
-  (let* ((size (total-review--line-count new-content))
-         (line-map (make-vector size nil))
-         (old 0) (new 0))
+  (let* ((new-line-count (total-review--line-count new-content))
+         (line-map (make-vector new-line-count nil))
+         (old-offset 0) (new-offset 0))
     (unless (equal old-content new-content)
       (let* ((coding-system-for-write 'utf-8-unix)
              (coding-system-for-read 'utf-8-unix)
-             (directory (make-temp-file "total-review-" t))
-             (default-directory directory))
+             (temp-directory (make-temp-file "total-review-" t))
+             (default-directory temp-directory))
         (unwind-protect
             (with-temp-buffer
               (write-region old-content nil "old" nil 'silent)
@@ -374,25 +366,25 @@ says that new line three corresponds to old line two."
               ;; so -0,0 describes an insertion at the very beginning.
               ;;
               ;; With zero context the gaps between hunks are unchanged.
-              ;; OLD and NEW count lines consumed on each side.  Copy the
+              ;; Each offset counts lines consumed on its side.  Copy the
               ;; gap into the map, then skip both changed spans.
               (while (re-search-forward
                       (rx bol "@@ -" (group (+ digit)) (opt "," (group (+ digit)))
                           " +" (group (+ digit)) (opt "," (group (+ digit))) " @@")
                       nil t)
-                (let* ((a (string-to-number (match-string 1)))
-                       (n (string-to-number (or (match-string 2) "1")))
-                       (b (string-to-number (match-string 3)))
-                       (m (string-to-number (or (match-string 4) "1")))
-                       (gap (- (if (zerop n) a (1- a)) old)))
-                  (unless (= gap (- (if (zerop m) b (1- b)) new))
+                (let* ((old-start (string-to-number (match-string 1)))
+                       (old-count (string-to-number (or (match-string 2) "1")))
+                       (new-start (string-to-number (match-string 3)))
+                       (new-count (string-to-number (or (match-string 4) "1")))
+                       (gap (- (if (zerop old-count) old-start (1- old-start)) old-offset)))
+                  (unless (= gap (- (if (zerop new-count) new-start (1- new-start)) new-offset))
                     (error "Inconsistent Git hunk"))
-                  (dotimes (i gap) (aset line-map (+ new i) (+ old i 1)))
-                  (cl-incf old (+ gap n))
-                  (cl-incf new (+ gap m)))))
-          (delete-directory directory t))))
-    (dotimes (i (- size new))
-      (aset line-map (+ new i) (+ old i 1)))
+                  (dotimes (i gap) (aset line-map (+ new-offset i) (+ old-offset i 1)))
+                  (cl-incf old-offset (+ gap old-count))
+                  (cl-incf new-offset (+ gap new-count)))))
+          (delete-directory temp-directory t))))
+    (dotimes (i (- new-line-count new-offset))
+      (aset line-map (+ new-offset i) (+ old-offset i 1)))
     line-map))
 
 ;;; Review history
@@ -412,52 +404,54 @@ if the version qualifies, even if its lines were already reviewed."
         (when (aref old-reviewed (1- line)) (aset reviewed i t))))
     t))
 
-(defun total-review--transfer-or-create-new-head-review (root path blob-id content &optional preview)
-  "Initialize a new HEAD review for PATH in ROOT from BLOB-ID and CONTENT.
+(defun total-review--transfer-or-create-new-head-review
+    (root relative-path blob-id content &optional preview)
+  "Initialize a new HEAD review for RELATIVE-PATH in ROOT from BLOB-ID and CONTENT.
 
 A merge can have several parents.  Try them in Git order and stop
 at the first stored review, even if every bit is clear.  Looking
 further could restore marks the reviewer deliberately cleared.
 With PREVIEW, return the initial bits without saving them."
   (let ((reviewed (make-bool-vector (total-review--line-count content) nil))
-        (history (total-review--git root "rev-list" "--parents" "-1" "HEAD")))
-    (cl-loop for parent in (cdr (split-string history))
-             for id = (cdr (assoc path (total-review--tree root parent path)))
-             for previous = (and id (total-review--get root path id))
-             when previous return
-             (let ((old-content (total-review--content root id)))
-               (unless (= (length previous) (total-review--line-count old-content))
-                 (error "Review length disagrees with parent of %s" path))
-               (total-review--transfer previous
+        (commit-ids-text (total-review--git root "rev-list" "--parents" "-1" "HEAD")))
+    (cl-loop for parent-commit-id in (cdr (split-string commit-ids-text))
+             for parent-blob-id = (total-review--blob-id root relative-path parent-commit-id)
+             for parent-reviewed =
+             (and parent-blob-id (total-review--get root relative-path parent-blob-id))
+             when parent-reviewed return
+             (let ((old-content (total-review--content root parent-blob-id)))
+               (unless (= (length parent-reviewed) (total-review--line-count old-content))
+                 (error "Review length disagrees with parent of %s" relative-path))
+               (total-review--transfer parent-reviewed
                                        (total-review--line-map old-content content)
                                        reviewed)))
-    (if preview reviewed (total-review--put root path blob-id reviewed))))
+    (if preview reviewed (total-review--put root relative-path blob-id reviewed))))
 
-(defun total-review--head-review (root path blob-id &optional content)
-  "Read or initialize BLOB-ID for tracked PATH in ROOT.
+(defun total-review--head-review (root relative-path blob-id &optional content)
+  "Read or initialize BLOB-ID for tracked RELATIVE-PATH in ROOT.
 
 Callers that already read the HEAD blob can supply CONTENT."
-  (or (total-review--get root path blob-id content)
+  (or (total-review--get root relative-path blob-id content)
       (total-review--transfer-or-create-new-head-review
-       root path blob-id (or content (total-review--content root blob-id)))))
+       root relative-path blob-id (or content (total-review--content root blob-id)))))
 
 (defun total-review--view ()
-  "Return (ROOT PATH BLOB-ID REVIEWED LINE-MAP) or nil for an untracked path.
+  "Return the current review view, or nil for an untracked file.
 
 A checkout can change HEAD without touching this buffer.  Read
 the committed version and compare it with the buffer once per
 command.  The resulting view lasts only as long as the command."
   (unless buffer-file-name (user-error "Visit a tracked file first"))
   (let* ((root (total-review--root))
-         (path (file-relative-name buffer-file-name root))
-         (blob-id (and (total-review--tracked-p root path)
-                       (cdr (assoc path (total-review--tree root "HEAD" path))))))
+         (relative-path (file-relative-name buffer-file-name root))
+         (blob-id (and (total-review--tracked-p root relative-path)
+                       (total-review--blob-id root relative-path "HEAD"))))
     (when blob-id
       (save-restriction
         (widen)
         (let ((content (total-review--content root blob-id)))
-          (list root path blob-id
-                (total-review--head-review root path blob-id content)
+          (list root relative-path blob-id
+                (total-review--head-review root relative-path blob-id content)
                 (total-review--line-map
                  content (buffer-substring-no-properties (point-min) (point-max)))))))))
 
@@ -474,37 +468,38 @@ percentage.  Historical reviews can restore manually cleared bits."
   (unless (<= 0 threshold 100) (user-error "Expected 0 to 100"))
   (unless buffer-file-name (user-error "Visit a tracked file first"))
   (let* ((root (total-review--root))
-         (path (file-relative-name buffer-file-name root))
-         (id (or (and (total-review--tracked-p root path)
-                      (cdr (assoc path (total-review--tree root "HEAD" path))))
-                 (user-error "No tracked HEAD file")))
-         (content (total-review--content root id))
-         (saved (total-review--get root path id content))
-         (bits (if saved (copy-sequence saved)
-                 (total-review--transfer-or-create-new-head-review root path id content t)))
-         (before (bool-vector-count-population bits))
-         (similar 0))
+         (relative-path (file-relative-name buffer-file-name root))
+         (blob-id (or (and (total-review--tracked-p root relative-path)
+                           (total-review--blob-id root relative-path "HEAD"))
+                      (user-error "No tracked HEAD file")))
+         (content (total-review--content root blob-id))
+         (saved-reviewed (total-review--get root relative-path blob-id content))
+         (reviewed (if saved-reviewed (copy-sequence saved-reviewed)
+                     (total-review--transfer-or-create-new-head-review
+                      root relative-path blob-id content t)))
+         (before-count (bool-vector-count-population reviewed))
+         (similar-count 0))
     (dolist (row (sqlite-select (total-review--db)
                                 "SELECT blob_id FROM reviews
                                  WHERE root=? AND path=? AND blob_id<>?"
-                                (list root path id)))
+                                (list root relative-path blob-id)))
       (when-let* ((old-content (ignore-errors (total-review--content root (car row)))))
-        (when (total-review--transfer (total-review--get root path (car row) old-content)
+        (when (total-review--transfer (total-review--get root relative-path (car row) old-content)
                                       (total-review--line-map old-content content)
-                                      bits threshold)
-          (cl-incf similar))))
-    (let ((added (- (bool-vector-count-population bits) before)))
+                                      reviewed threshold)
+          (cl-incf similar-count))))
+    (let ((added-count (- (bool-vector-count-population reviewed) before-count)))
       (cond
-       ((zerop added) (message "No additional reviewed lines to recover"))
+       ((zerop added-count) (message "No additional reviewed lines to recover"))
        ((y-or-n-p (format "Recover %d reviewed line(s) from %d similar version(s) of %s? "
-                          added similar path))
-        (unless (and (equal id (cdr (assoc path (total-review--tree root "HEAD" path))))
-                     (total-review--tracked-p root path)
-                     (equal saved (total-review--get root path id)))
+                          added-count similar-count relative-path))
+        (unless (and (equal blob-id (total-review--blob-id root relative-path "HEAD"))
+                     (total-review--tracked-p root relative-path)
+                     (equal saved-reviewed (total-review--get root relative-path blob-id)))
           (user-error "Review changed during confirmation.  Please try again"))
-        (total-review--put root path id bits)
-        (total-review--sync root path)
-        (message "Restored %d reviewed lines" added))))))
+        (total-review--put root relative-path blob-id reviewed)
+        (total-review--sync root relative-path)
+        (message "Restored %d reviewed lines" added-count))))))
 
 ;;; Display and commands
 
@@ -564,6 +559,12 @@ and the region background apply to the same buffer text."
             (forward-line 1))))
       (nreverse starts))))
 
+(defun total-review--percent (reviewed-count line-count)
+  "Return the percentage of LINE-COUNT covered by REVIEWED-COUNT.
+
+An empty file has no lines left to review."
+  (if (zerop line-count) 100.0 (/ (* 100.0 reviewed-count) line-count)))
+
 (defun total-review-progress (&optional reviewed)
   "Show how much of this file's HEAD version has been reviewed.
 
@@ -571,12 +572,12 @@ Local edits can hide committed lines.  They still count toward
 the total, just as they do in the project report.  A marking
 command can pass REVIEWED directly to avoid reading it again."
   (interactive)
-  (let* ((bits (or reviewed (nth 3 (total-review--view))
-                   (user-error "No tracked HEAD file")))
-         (n (length bits))
-         (done (bool-vector-count-population bits)))
+  (let* ((head-reviewed (or reviewed (nth 3 (total-review--view))
+                            (user-error "No tracked HEAD file")))
+         (line-count (length head-reviewed))
+         (reviewed-count (bool-vector-count-population head-reviewed)))
     (message "Total Review: %d/%d reviewed (%.1f%%)"
-             done n (if (zerop n) 100.0 (/ (* 100.0 done) n)))))
+             reviewed-count line-count (total-review--percent reviewed-count line-count))))
 
 (defun total-review--mark (value)
   "Set the committed lines touched by the region or point to VALUE.
@@ -584,7 +585,7 @@ command can pass REVIEWED directly to avoid reading it again."
 The region ends between characters.  Its last character belongs
 to the preceding line when the region ends at a line beginning."
   (pcase-let* ((view (or (total-review--view) (user-error "No tracked HEAD file")))
-               (`(,root ,path ,blob-id ,reviewed ,line-map) view)
+               (`(,root ,relative-path ,blob-id ,reviewed ,line-map) view)
                (active (use-region-p))
                (beg (if active (region-beginning) (point)))
                (end (if active (max beg (1- (region-end))) beg)))
@@ -592,9 +593,9 @@ to the preceding line when the region ends at a line beginning."
              below (min (length line-map) (line-number-at-pos end t))
              for line = (aref line-map i)
              when line do (aset reviewed (1- line) value))
-    (total-review--put root path blob-id reviewed)
+    (total-review--put root relative-path blob-id reviewed)
     (deactivate-mark)
-    (total-review--sync root path view)
+    (total-review--sync root relative-path view)
     (total-review-progress reviewed)))
 
 (defun total-review-mark-reviewed ()
@@ -713,8 +714,8 @@ Use `total-review-track-file' to begin tracking a new path."
 (define-globalized-minor-mode global-total-review-mode
   total-review-mode total-review--maybe-enable)
 
-(defun total-review--sync (root &optional path view)
-  "Update visiting buffers for ROOT, optionally limited to PATH.
+(defun total-review--sync (root &optional relative-path view)
+  "Update visiting buffers for ROOT, optionally limited to RELATIVE-PATH.
 
 Marking changes only the review bits.  The current buffer can
 reuse its VIEW.  Another buffer may have different unsaved edits
@@ -724,7 +725,8 @@ and needs its own comparison."
       (with-current-buffer buffer
         (when (and buffer-file-name (or total-review-mode global-total-review-mode)
                    (string-prefix-p root buffer-file-name)
-                   (or (null path) (equal path (file-relative-name buffer-file-name root))))
+                   (or (null relative-path)
+                       (equal relative-path (file-relative-name buffer-file-name root))))
           (cond ((not (total-review--tracked-p root (file-relative-name buffer-file-name root)))
                  (when total-review-mode (total-review-mode -1)))
                 ((and view (eq source buffer) total-review-mode)
@@ -734,8 +736,8 @@ and needs its own comparison."
 
 ;;; Tracking
 
-(defun total-review--inspect (root path blob-id size explicit)
-  "Return a line count for PATH in ROOT, or a reason to skip it.
+(defun total-review--inspect (root relative-path blob-id size explicit)
+  "Return a line count for RELATIVE-PATH in ROOT, or a reason to skip it.
 
 A project can contain huge assets.  Check SIZE and the name before
 loading BLOB-ID.  An EXPLICIT selection bypasses bulk limits but
@@ -745,17 +747,17 @@ still has to look like text."
      ((and (not explicit) (> size total-review-max-file-size))
       (format "Over size limit (%d bytes)" size))
      ((and (not explicit)
-           (cl-some (lambda (pattern) (string-match-p pattern path))
+           (cl-some (lambda (pattern) (string-match-p pattern relative-path))
                     total-review-excluded-patterns))
       "Excluded by pattern")
-     ((member-ignore-case (or (file-name-extension path) "")
+     ((member-ignore-case (or (file-name-extension relative-path) "")
                           total-review-binary-extensions)
       "Binary extension")
      ((string-match-p
        "\0\\(?:binary\0set\\|diff\0unset\\)\0"
        (or (ignore-errors (total-review--git root "check-attr" "--source=HEAD"
-                                             "-z" "binary" "diff" "--" path))
-           (total-review--git root "check-attr" "-z" "binary" "diff" "--" path)))
+                                             "-z" "binary" "diff" "--" relative-path))
+           (total-review--git root "check-attr" "-z" "binary" "diff" "--" relative-path)))
       "Git attributes mark this file as binary")
      (t
       (let ((content (total-review--content root blob-id)))
@@ -765,59 +767,62 @@ still has to look like text."
                                 content))
              (length content))
           "Frequent control characters")
-         ((cl-loop with start = 0
-                   for end = (or (string-search "\n" content start) (length content))
-                   thereis (> (- end start) 10000)
-                   until (= end (length content))
-                   do (setq start (1+ end)))
+         ((cl-loop with start-index = 0
+                   for end-index = (or (string-search "\n" content start-index) (length content))
+                   thereis (> (- end-index start-index) 10000)
+                   until (= end-index (length content))
+                   do (setq start-index (1+ end-index)))
           "Line longer than 10,000 characters")
          (t (total-review--line-count content))))))))
 
-(defun total-review--track (root &optional paths explicit preview)
-  "Track PATHS in ROOT and return the skipped paths with their reasons.
+(defun total-review--track (root &optional relative-paths explicit preview)
+  "Track RELATIVE-PATHS in ROOT and return the skipped paths with their reasons.
 
-Without PATHS, consider every regular file in HEAD.  EXPLICIT means
+Without RELATIVE-PATHS, consider every regular file in HEAD.  EXPLICIT means
 the user picked one file.  PREVIEW runs the same checks without
 adding any files."
   (let ((sizes (make-hash-table :test #'equal))
-        (existing 0) pending skipped)
+        (existing-count 0) pending-files skipped)
     ;; Count first so the question describes exactly what will change.
     ;;
     ;; Each new file needs only a path, a blob ID and a line count.
     ;; Keep those three values until the user answers, then open the
     ;; write transaction.  No file needs a second inspection.
-    (pcase-dolist (`(,path . ,id) (total-review--tree root "HEAD" nil sizes))
-      (when (or (null paths) (member path paths))
-        (if (total-review--tracked-p root path)
-            (cl-incf existing)
-          (let ((result (total-review--inspect root path id (gethash path sizes) explicit)))
-            (cond ((numberp result) (push (list path id result) pending))
-                  (explicit (user-error "%s: %s" path result))
-                  (t (push (cons path result) skipped)))))))
+    (pcase-dolist (`(,relative-path . ,blob-id) (total-review--tree root "HEAD" nil sizes))
+      (when (or (null relative-paths) (member relative-path relative-paths))
+        (if (total-review--tracked-p root relative-path)
+            (cl-incf existing-count)
+          (let ((result (total-review--inspect root relative-path blob-id
+                                               (gethash relative-path sizes) explicit)))
+            (cond ((numberp result) (push (list relative-path blob-id result) pending-files))
+                  (explicit (user-error "%s: %s" relative-path result))
+                  (t (push (cons relative-path result) skipped)))))))
     (unless preview
       (cond
-       ((null pending)
+       ((null pending-files)
         (message "No new files to track (%d already tracked, %d skipped)"
-                 existing (length skipped)))
+                 existing-count (length skipped)))
        ((or explicit
             (y-or-n-p
              (format "Track %d new file(s) in %s? (%d already tracked, %d skipped) "
-                     (length pending) (abbreviate-file-name root) existing (length skipped))))
+                     (length pending-files) (abbreviate-file-name root)
+                     existing-count (length skipped))))
         (with-sqlite-transaction (total-review--db)
-          (pcase-dolist (`(,path ,id ,count) pending)
-            (unless (total-review--tracked-p root path)
-              (total-review--put root path id (make-bool-vector count nil)))))
+          (pcase-dolist (`(,relative-path ,blob-id ,line-count) pending-files)
+            (unless (total-review--tracked-p root relative-path)
+              (total-review--put root relative-path blob-id (make-bool-vector line-count nil)))))
         (total-review--sync root)
         (message "Added %d files, %d already tracked, %d skipped"
-                 (length pending) existing (length skipped)))))
+                 (length pending-files)
+                 existing-count (length skipped)))))
     (nreverse skipped)))
 
 (defun total-review--show-skipped (skipped)
   "Display SKIPPED paths and the reason each was excluded."
   (with-output-to-temp-buffer "*Total Review exclusions*"
     (unless skipped (princ "No regular files excluded.\n"))
-    (pcase-dolist (`(,path . ,reason) skipped)
-      (princ (format "%s  —  %s\n" path reason)))))
+    (pcase-dolist (`(,relative-path . ,reason) skipped)
+      (princ (format "%s  —  %s\n" relative-path reason)))))
 
 (defun total-review-list-skipped-project-files ()
   "Show which regular files in HEAD bulk tracking would skip.
@@ -836,7 +841,7 @@ to pick up new files.  Existing reviews are preserved."
   (when-let* ((skipped (total-review--track (total-review--root))))
     (total-review--show-skipped skipped)))
 
-(defun total-review--dired-paths (root)
+(defun total-review--dired-relative-paths (root)
   "Return Dired's selected filenames as paths relative to ROOT."
   (mapcar (lambda (filename) (file-relative-name filename root))
           (dired-get-marked-files)))
@@ -845,43 +850,51 @@ to pick up new files.  Existing reviews are preserved."
   "Track selected regular files in Dired using the project exclusions."
   (interactive)
   (let ((root (total-review--root)))
-    (total-review--track root (total-review--dired-paths root))))
+    (total-review--track root (total-review--dired-relative-paths root))))
 
-(defun total-review--read-path (root prompt paths &optional multiple)
-  "Read one of PATHS in ROOT with PROMPT, defaulting to the visited path.
+(defun total-review--read-relative-path (root prompt relative-paths &optional multiple)
+  "Read one of RELATIVE-PATHS in ROOT with PROMPT, defaulting to the visited path.
 
 With MULTIPLE, return a list of distinct paths.  A path can contain
 commas, so check that the completion separator won't split any of
 the candidates before asking for a selection."
-  (unless paths (user-error "No candidate files"))
-  (let* ((path (and buffer-file-name (file-relative-name buffer-file-name root)))
+  (unless relative-paths (user-error "No candidate files"))
+  (let* ((visited-relative-path
+          (and buffer-file-name (file-relative-name buffer-file-name root)))
          (completion-extra-properties
           (list :annotation-function
-                (lambda (candidate)
-                  (unless (file-exists-p (expand-file-name candidate root))
+                (lambda (relative-path)
+                  (unless (file-exists-p (total-review--filename root relative-path))
                     " (missing)")))))
-    (let ((default (and (member path paths) path)))
+    (let ((default-relative-path
+           (and (member visited-relative-path relative-paths)
+                visited-relative-path)))
       (if (not multiple)
-          (completing-read prompt paths nil t nil nil default)
+          (completing-read prompt relative-paths nil t nil nil
+                           default-relative-path)
         (let ((crm-separator crm-separator))
-          (when (cl-some (lambda (name) (string-match-p crm-separator name)) paths)
+          (when (cl-some (lambda (relative-path)
+                           (string-match-p crm-separator relative-path))
+                         relative-paths)
             (let ((separator
                    (cl-find-if (lambda (sep)
-                                 (not (cl-some (lambda (name) (string-search sep name))
-                                               paths)))
+                                 (not (cl-some (lambda (relative-path)
+                                                 (string-search sep relative-path))
+                                               relative-paths)))
                                '("|" ";" ":" "#" "@" "~" "^" "!" "·"))))
               (unless separator (user-error "No unused separator.  Select one file at a time"))
               (setq crm-separator (regexp-quote separator)
                     prompt (format "%s(separate with %s) " prompt separator))))
-          (delete-dups (completing-read-multiple prompt paths nil t nil nil default)))))))
+          (delete-dups (completing-read-multiple prompt relative-paths nil t nil nil
+                                                 default-relative-path)))))))
 
 (defun total-review-track-file ()
   "Track a committed text file even if excluded from bulk tracking."
   (interactive)
   (let* ((root (total-review--root))
          (tree (total-review--tree root "HEAD"))
-         (path (total-review--read-path root "Track: " (mapcar #'car tree))))
-    (total-review--track root (list path) t)))
+         (relative-path (total-review--read-relative-path root "Track: " (mapcar #'car tree))))
+    (total-review--track root (list relative-path) t)))
 
 (defun total-review--forget (delete &optional scope)
   "Clear saved progress for SCOPE, removing tracking too with DELETE.
@@ -892,41 +905,49 @@ t for one path, `multiple' for names chosen together, `dired' for
 marked files or nil for the project."
   (let* ((root (total-review--root))
          (action (if delete "Untrack" "Reset"))
-         (tracked (total-review--paths root))
-         (selected (pcase scope
-                     ('dired (cl-intersection tracked (total-review--dired-paths root)
-                                              :test #'equal))
-                     ('multiple (when tracked
-                                  (total-review--read-path root (concat action ": ") tracked t)))
-                     ('t (when tracked
-                           (list (total-review--read-path root (concat action ": ") tracked))))
-                     (_ tracked)))
+         (tracked-relative-paths (total-review--relative-paths root))
+         (selected-relative-paths
+          (pcase scope
+            ('dired (cl-intersection tracked-relative-paths
+                                     (total-review--dired-relative-paths root)
+                                     :test #'equal))
+            ('multiple (when tracked-relative-paths
+                         (total-review--read-relative-path
+                          root (concat action ": ")
+                          tracked-relative-paths t)))
+            ('t (when tracked-relative-paths
+                  (list (total-review--read-relative-path
+                         root (concat action ": ")
+                         tracked-relative-paths))))
+            (_ tracked-relative-paths)))
          ;; A reset has work to do only if some version has a set bit.
          ;;
          ;; An empty review still tracks the path, so always include
          ;; it when the user wants to remove tracking altogether.
-         (paths (if delete selected
-                  (cl-intersection
-                   selected
-                   (mapcar #'car (sqlite-select
-                                  (total-review--db)
-                                  "SELECT DISTINCT path FROM reviews WHERE root=?
+         (relative-paths
+          (if delete selected-relative-paths
+            (cl-intersection
+             selected-relative-paths
+             (mapcar #'car (sqlite-select
+                            (total-review--db)
+                            "SELECT DISTINCT path FROM reviews WHERE root=?
                                    AND reviewed<>zeroblob(length(reviewed))" (list root)))
-                   :test #'equal)))
-         (target (if (and (memq scope '(t multiple)) (length= paths 1)) (car paths)
-                   (format "%d file(s) in %s" (length paths) (abbreviate-file-name root)))))
+             :test #'equal)))
+         (target (if (and (memq scope '(t multiple)) (length= relative-paths 1))
+                     (car relative-paths)
+                   (format "%d file(s) in %s" (length relative-paths) (abbreviate-file-name root)))))
     (cond
-     ((null paths) (message "Nothing to %s" (downcase action)))
+     ((null relative-paths) (message "Nothing to %s" (downcase action)))
      ((yes-or-no-p (format (if delete "Untrack %s and erase all review history? "
                              "Reset all review history for %s? ") target))
       (with-sqlite-transaction (total-review--db)
-        (dolist (path paths)
+        (dolist (relative-path relative-paths)
           (sqlite-execute (total-review--db)
                           (if delete "DELETE FROM reviews WHERE root=? AND path=?"
                             "UPDATE reviews SET reviewed=zeroblob(length(reviewed))
                              WHERE root=? AND path=?")
-                          (list root path))))
-      (total-review--sync root (and (length= paths 1) (car paths)))))))
+                          (list root relative-path))))
+      (total-review--sync root (and (length= relative-paths 1) (car relative-paths)))))))
 
 (defun total-review-reset-dired ()
   "Clear all versions of selected files in Dired and keep tracking them."
@@ -971,24 +992,26 @@ A branch change can temporarily hide files.  Review the list before
 confirming removal of their history across branches."
   (interactive)
   (let* ((root (total-review--root))
-         (missing (cl-remove-if (lambda (path) (file-exists-p (expand-file-name path root)))
-                                (total-review--paths root))))
-    (if (null missing)
+         (missing-relative-paths
+          (cl-remove-if (lambda (relative-path)
+                          (file-exists-p (total-review--filename root relative-path)))
+                        (total-review--relative-paths root))))
+    (if (null missing-relative-paths)
         (message "No missing files")
       (with-output-to-temp-buffer "*Missing review files*"
-        (dolist (path missing) (princ path) (terpri)))
-      (when (yes-or-no-p (format "Untrack these %d missing files? " (length missing)))
+        (dolist (relative-path missing-relative-paths) (princ relative-path) (terpri)))
+      (when (yes-or-no-p (format "Untrack these %d missing files? " (length missing-relative-paths)))
         (with-sqlite-transaction (total-review--db)
-          (dolist (path missing)
+          (dolist (relative-path missing-relative-paths)
             (sqlite-execute (total-review--db)
                             "DELETE FROM reviews WHERE root=? AND path=?"
-                            (list root path))))
+                            (list root relative-path))))
         (total-review--sync root)))))
 
 ;;; Project progress
 
 (defun total-review--project-reviews (root function)
-  "Call FUNCTION with the path, blob ID and review for each tracked file.
+  "Call FUNCTION with the relative path, blob ID and review for each tracked file.
 
 Both the report and random navigation start with committed lines.
 A single tree listing identifies the versions in HEAD.  Only new
@@ -996,47 +1019,47 @@ versions need Git contents to initialize their review.
 
 Return (ABSENT ERRORS) so one unreadable review need not hide
 the rest of the project."
-  (let ((tree (make-hash-table :test #'equal)) absent errors)
-    (pcase-dolist (`(,path . ,id) (total-review--tree root "HEAD"))
-      (puthash path id tree))
+  (let ((tree (make-hash-table :test #'equal)) absent-relative-paths errors)
+    (pcase-dolist (`(,relative-path . ,blob-id) (total-review--tree root "HEAD"))
+      (puthash relative-path blob-id tree))
     (with-sqlite-transaction (total-review--db)
-      (dolist (path (total-review--paths root))
-        (if-let* ((id (gethash path tree)))
-            (when-let* ((bits (condition-case err
-                                  (total-review--head-review root path id)
-                                (error
-                                 (push (format "%s — %s" path (error-message-string err))
-                                       errors)
-                                 nil))))
-              (funcall function path id bits))
-          (push path absent))))
-    (list (nreverse absent) (nreverse errors))))
+      (dolist (relative-path (total-review--relative-paths root))
+        (if-let* ((blob-id (gethash relative-path tree)))
+            (when-let* ((reviewed (condition-case err
+                                      (total-review--head-review root relative-path blob-id)
+                                    (error
+                                     (push (format "%s — %s" relative-path (error-message-string err))
+                                           errors)
+                                     nil))))
+              (funcall function relative-path blob-id reviewed))
+          (push relative-path absent-relative-paths))))
+    (list (nreverse absent-relative-paths) (nreverse errors))))
 
 ;;; Project navigation
 
-(defun total-review--pending-lines (root filename id bits)
+(defun total-review--pending-lines (root filename blob-id reviewed)
   "Find the working lines in FILENAME still awaiting review.
 
-A committed line can disappear during editing.  Compare blob ID
+A committed line can disappear during editing.  Compare BLOB-ID
 in ROOT with the live buffer when possible.  Only unchanged lines
-with clear review BITS can be visited."
+with a clear bit in REVIEWED can be visited."
   (let ((buffer (get-file-buffer filename)))
     (when (or buffer (and (file-regular-p filename) (file-readable-p filename)
                           (file-in-directory-p filename root)))
-      (let* ((content (total-review--content root id))
-             (working (if buffer
-                          (with-current-buffer buffer
-                            (save-restriction
-                              (widen)
-                              (buffer-substring-no-properties (point-min) (point-max))))
-                        (with-temp-buffer
-                          (insert-file-contents filename)
-                          (buffer-string))))
-             (line-map (total-review--line-map content working)))
-        (unless (= (length bits) (total-review--line-count content))
+      (let* ((content (total-review--content root blob-id))
+             (working-content (if buffer
+                                  (with-current-buffer buffer
+                                    (save-restriction
+                                      (widen)
+                                      (buffer-substring-no-properties (point-min) (point-max))))
+                                (with-temp-buffer
+                                  (insert-file-contents filename)
+                                  (buffer-string))))
+             (line-map (total-review--line-map content working-content)))
+        (unless (= (length reviewed) (total-review--line-count content))
           (error "Review length disagrees with HEAD for %s" filename))
-        (cl-loop for old across line-map for line from 1
-                 when (and old (not (aref bits (1- old)))) collect line)))))
+        (cl-loop for old-line across line-map for line from 1
+                 when (and old-line (not (aref reviewed (1- old-line)))) collect line)))))
 
 (defun total-review--random-target (root)
   "Choose a (filename . line) uniformly among eligible lines in ROOT.
@@ -1044,18 +1067,20 @@ with clear review BITS can be visited."
 Imagine numbering all pending lines across the project.  We can
 pick a number and locate its file using only the counts in SQLite.
 The actual line numbers can wait until we know which file to open."
-  (let ((total 0) candidates target)
+  (let ((total-pending-count 0) candidates target)
     (let ((errors
            (cadr (total-review--project-reviews
-                  root (lambda (path id bits)
-                         (let ((n (- (length bits) (bool-vector-count-population bits))))
-                           (when (> n 0)
-                             (cl-incf total n)
-                             (push (list n (expand-file-name (concat "./" path) root)
-                                         id bits nil) candidates))))))))
+                  root (lambda (relative-path blob-id reviewed)
+                         (let ((pending-count (- (length reviewed)
+                                                 (bool-vector-count-population reviewed))))
+                           (when (> pending-count 0)
+                             (cl-incf total-pending-count pending-count)
+                             (push (list pending-count
+                                         (total-review--filename root relative-path)
+                                         blob-id reviewed nil) candidates))))))))
       (when errors (message "Skipped %d unreadable reviews" (length errors))))
-    (while (and (> total 0) (not target))
-      (let ((index (random total))
+    (while (and (> total-pending-count 0) (not target))
+      (let ((index (random total-pending-count))
             (rest candidates))
         (while (>= index (caar rest))
           (cl-decf index (caar rest))
@@ -1065,13 +1090,14 @@ The actual line numbers can wait until we know which file to open."
         ;; Give each surviving line one slot at the front of this
         ;; file's range.  If we picked an empty slot, discard all
         ;; empty slots for this file and draw again across the project.
-        ;; Each retry reduces TOTAL and keeps the remaining odds equal.
-        (pcase-let* ((`(,count ,filename ,id ,bits ,cached) (car rest))
-                     (lines (or cached (total-review--pending-lines root filename id bits))))
+        ;; Each retry reduces the count and keeps the remaining odds equal.
+        (pcase-let* ((`(,pending-count ,filename ,blob-id ,reviewed ,cached-lines) (car rest))
+                     (lines (or cached-lines
+                                (total-review--pending-lines root filename blob-id reviewed))))
           (if-let* ((line (nth index lines)))
               (setq target (cons filename line))
-            (cl-decf total (- count (length lines)))
-            (setcar rest (list (length lines) filename id bits lines))))))
+            (cl-decf total-pending-count (- pending-count (length lines)))
+            (setcar rest (list (length lines) filename blob-id reviewed lines))))))
     (or target (user-error "No unchanged unreviewed lines to visit"))))
 
 (defun total-review-random-project ()
@@ -1094,7 +1120,9 @@ Unsaved edits count when deciding which lines are still present."
 
 (defun total-review--visit (button)
   "Visit the path at BUTTON and jump to its first unreviewed group."
-  (let ((filename (expand-file-name (concat "./" (button-get button 'path)))))
+  (let* ((root default-directory)
+         (relative-path (button-get button 'relative-path))
+         (filename (total-review--filename root relative-path)))
     (unless (file-regular-p filename) (user-error "Missing working file"))
     (find-file filename)
     (unless total-review-mode (total-review-mode 1))
@@ -1117,38 +1145,44 @@ relative path.  Keeping numbers unformatted until the last step
 lets us sort percentages and counts by their actual values."
   (let* ((inhibit-read-only t)
          (root default-directory)
-         (total 0) (done 0) rows
+         (total-line-count 0) (total-reviewed-count 0) report-rows
          (diagnostics
           (total-review--project-reviews
-           root (lambda (path _id bits)
-                  (let ((n (length bits)) (k (bool-vector-count-population bits)))
-                    (cl-incf total n)
-                    (cl-incf done k)
-                    (push (vector k (- n k) n (if (zerop n) 100.0 (/ (* 100.0 k) n))
-                                  path) rows)))))
-         (absent (car diagnostics))
+           root (lambda (relative-path _blob-id reviewed)
+                  (let ((line-count (length reviewed))
+                        (reviewed-count (bool-vector-count-population reviewed)))
+                    (cl-incf total-line-count line-count)
+                    (cl-incf total-reviewed-count reviewed-count)
+                    (push (vector reviewed-count (- line-count reviewed-count) line-count
+                                  (total-review--percent reviewed-count line-count)
+                                  relative-path) report-rows)))))
+         (absent-relative-paths (car diagnostics))
          (errors (cadr diagnostics))
-         (progress (if (zerop total) 100.0 (/ (* 100.0 done) total)))
-         (width (max 8 (length (number-to-string total))))
+         (total-percent (total-review--percent total-reviewed-count total-line-count))
+         (width (max 8 (length (number-to-string total-line-count))))
          (numbers (format "%%%dd  %%%dd  %%%dd  %%8.2f%%%%  " width width width))
          (rule (concat (make-string (+ (* 3 width) 44) ?-) "\n"))
          (column total-review--sort-column))
-    (setq rows (sort rows (lambda (a b)
-                            (let ((x (aref a column)) (y (aref b column)))
-                              (if (equal x y) (string< (aref a 4) (aref b 4))
-                                (funcall (if (= column 4) #'string< #'<)
-                                         (if total-review--descending y x)
-                                         (if total-review--descending x y)))))))
+    (setq report-rows (sort report-rows (lambda (a b)
+                                          (let ((x (aref a column)) (y (aref b column)))
+                                            (if (equal x y) (string< (aref a 4) (aref b 4))
+                                              (funcall (if (= column 4) #'string< #'<)
+                                                       (if total-review--descending y x)
+                                                       (if total-review--descending x y)))))))
     (erase-buffer)
     (insert (propertize "Total Review\n\n" 'face 'bold)
             "Project:   " (abbreviate-file-name root) "\n"
             "Database:  " (abbreviate-file-name total-review-database-file) "\n\n"
-            (format "Tracked files: %d" (+ (length rows) (length absent) (length errors)))
-            (if (or absent errors) (format " (%d included in totals)" (length rows)) "")
+            (format "Tracked files: %d" (+ (length report-rows)
+                                           (length absent-relative-paths) (length errors)))
+            (if (or absent-relative-paths errors)
+                (format " (%d included in totals)" (length report-rows)) "")
             "\n"
-            (format "Reviewed:      %d / %d lines (%.2f%%)\n" done total progress)
-            (format "Remaining:     %d lines\n" (- total done)))
-    (when absent (insert (format "Absent from HEAD: %d\n" (length absent))))
+            (format "Reviewed:      %d / %d lines (%.2f%%)\n" total-reviewed-count total-line-count
+                    total-percent)
+            (format "Remaining:     %d lines\n" (- total-line-count total-reviewed-count)))
+    (when absent-relative-paths
+      (insert (format "Absent from HEAD: %d\n" (length absent-relative-paths))))
     (when errors
       (insert (propertize (format "Errors: %d (excluded from totals)\n" (length errors))
                           'face 'warning)))
@@ -1161,15 +1195,17 @@ lets us sort percentages and counts by their actual values."
                                  'follow-link t 'help-echo "Sort by this column")
              (insert "  "))
     (insert "\n" rule)
-    (pcase-dolist (`[,reviewed ,pending ,count ,percent ,path] rows)
-      (insert (format numbers reviewed pending count percent))
-      (insert-text-button (string-replace "\n" "\\n" path)
-                          'path path 'action #'total-review--visit 'follow-link t)
+    (pcase-dolist (`[,reviewed-count ,pending-count ,line-count ,percent ,relative-path] report-rows)
+      (insert (format numbers reviewed-count pending-count line-count percent))
+      (insert-text-button (string-replace "\n" "\\n" relative-path)
+                          'relative-path relative-path 'action #'total-review--visit 'follow-link t)
       (insert "\n"))
-    (insert rule (format numbers done (- total done) total progress) "Totals\n")
-    (when absent
+    (insert rule (format numbers total-reviewed-count (- total-line-count total-reviewed-count)
+                         total-line-count total-percent) "Totals\n")
+    (when absent-relative-paths
       (insert "\nTracked files absent from HEAD\n")
-      (dolist (path absent) (insert "  " (string-replace "\n" "\\n" path) "\n")))
+      (dolist (relative-path absent-relative-paths)
+        (insert "  " (string-replace "\n" "\\n" relative-path) "\n")))
     (when errors
       (insert "\nErrors excluded from totals\n")
       (dolist (problem errors) (insert "  " problem "\n")))
