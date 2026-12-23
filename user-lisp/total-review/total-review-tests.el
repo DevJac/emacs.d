@@ -69,6 +69,20 @@
     (should (equal (total-review--filename root "~/player.gd")
                    "/some/project/~/player.gd"))))
 
+(ert-deftest total-review-pack-reviewed ()
+  "Check the stored bytes independently of the unpacker."
+  (let ((packed-reviewed (total-review--pack-reviewed
+                          (bool-vector t nil nil nil nil nil nil t t))))
+    (should-not (multibyte-string-p packed-reviewed))
+    (should (equal packed-reviewed (unibyte-string #x81 #x80))))
+  (should (equal (total-review--pack-reviewed (bool-vector)) "")))
+
+(ert-deftest total-review-unpack-reviewed ()
+  "Read only the requested lines, even when the padding bits are set."
+  (should (equal (total-review--unpack-reviewed (unibyte-string #x41 #xff) 10)
+                 (bool-vector nil t nil nil nil nil nil t t t)))
+  (should (equal (total-review--unpack-reviewed "" 0) (bool-vector))))
+
 (ert-deftest total-review-packed-bits ()
   (total-review-test--project
     (dolist (line-count '(0 1 4 7 8 9 16 19 256))

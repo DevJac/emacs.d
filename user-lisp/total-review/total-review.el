@@ -1,7 +1,7 @@
 ;;; total-review.el --- Total Reviews instead of total rewrites -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 1.4.2
+;; Version: 1.4.3
 
 ;;; Commentary:
 
@@ -51,6 +51,10 @@
 ;;; Naming conventions
 
 ;; Projects and files
+;;
+;; Files are represented 2 ways with variables. The relative path
+;; makes sense together with a root. The absolute filename stands on
+;; its own.
 ;;
 ;; root
 ;;   String containing the absolute directory name of a Git working
@@ -234,41 +238,58 @@ With nil, derive an underline from the default background color."
                  "SELECT 1 FROM reviews WHERE root=? AND path=? LIMIT 1"
                  (list root relative-path)))
 
-(defun total-review--put (root relative-path blob-id reviewed)
-  "Save REVIEWED for BLOB-ID at RELATIVE-PATH in ROOT.
+(defun total-review--pack-reviewed (reviewed)
+  "Pack the bool-vector REVIEWED into a unibyte string.
 
-Each byte holds eight lines, starting with the high bit.  The line
-count tells us how many bits to use in the last byte."
-  (let ((packed-reviewed (make-string (/ (+ 7 (length reviewed)) 8) 0)))
+Each byte holds eight lines.  Line 1 uses the high bit of the
+first byte, line 8 uses the low bit, and line 9 starts the next
+byte.  Unused bits in the last byte stay clear."
+  (let ((packed-reviewed (make-string (ceiling (length reviewed) 8) 0)))
     (dotimes (i (length reviewed))
       (when (aref reviewed i)
-        (let ((j (/ i 8)))
-          (aset packed-reviewed j (logior (aref packed-reviewed j) (ash 128 (- (% i 8))))))))
-    (sqlite-execute (total-review--db)
-                    "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,CAST(? AS BLOB))"
-                    (list root relative-path blob-id (length reviewed) packed-reviewed)))
+        (let ((byte-index (/ i 8))
+              (mask (ash 128 (- (% i 8)))))
+          (aset packed-reviewed byte-index
+                (logior (aref packed-reviewed byte-index) mask)))))
+    packed-reviewed))
+
+(defun total-review--unpack-reviewed (packed-reviewed line-count)
+  "Read LINE-COUNT review bits from PACKED-REVIEWED into a bool-vector.
+
+A clear bit can mean either an unreviewed line or unused space.
+The line count tells us where to stop reading the last byte."
+  (let ((reviewed (make-bool-vector line-count nil)))
+    (dotimes (i line-count)
+      (let ((byte (aref packed-reviewed (/ i 8)))
+            (mask (ash 128 (- (% i 8)))))
+        (aset reviewed i (> (logand byte mask) 0))))
+    reviewed))
+
+(defun total-review--put (root relative-path blob-id reviewed)
+  "Save and return REVIEWED for BLOB-ID at RELATIVE-PATH in ROOT."
+  (sqlite-execute (total-review--db)
+                  "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,CAST(? AS BLOB))"
+                  (list root relative-path blob-id (length reviewed)
+                        (total-review--pack-reviewed reviewed)))
   reviewed)
 
 (defun total-review--get (root relative-path blob-id &optional content)
   "Return the review for ROOT, RELATIVE-PATH and BLOB-ID, or nil if absent.
 
-A byte can hold up to eight lines.  Check the byte count before
-unpacking.  When CONTENT is available, check the exact line count too."
+The stored line count determines the expected byte count.  When
+CONTENT is available, check the line count against the text too."
   (when-let* ((row (car (sqlite-select
                          (total-review--db)
                          "SELECT line_count, reviewed FROM reviews
                           WHERE root=? AND path=? AND blob_id=?"
                          (list root relative-path blob-id)))))
-    (unless (and (natnump (car row)) (stringp (cadr row))
-                 (= (length (cadr row)) (/ (+ 7 (car row)) 8))
-                 (or (null content) (= (car row) (total-review--line-count content))))
-      (error "Inconsistent review data for %s at %s" relative-path blob-id))
-    (let ((reviewed (make-bool-vector (car row) nil))
+    (let ((line-count (car row))
           (packed-reviewed (cadr row)))
-      (dotimes (i (length reviewed))
-        (aset reviewed i (> (logand (ash 128 (- (% i 8)))
-                                    (aref packed-reviewed (/ i 8))) 0)))
-      reviewed)))
+      (unless (and (natnump line-count) (stringp packed-reviewed)
+                   (= (length packed-reviewed) (ceiling line-count 8))
+                   (or (null content) (= line-count (total-review--line-count content))))
+        (error "Inconsistent review data for %s at %s" relative-path blob-id))
+      (total-review--unpack-reviewed packed-reviewed line-count))))
 
 ;;; Committed files
 
