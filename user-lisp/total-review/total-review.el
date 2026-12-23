@@ -52,9 +52,6 @@
 
 ;; Projects and files
 ;;
-;; A file can have two names here.  The relative path makes sense
-;; together with a root.  The absolute filename stands on its own.
-;;
 ;; root
 ;;   String containing the absolute directory name of a Git working
 ;;   tree, including the trailing slash.
@@ -169,7 +166,10 @@
   "Regular expressions matching paths to skip during bulk tracking.
 
 An explicit `total-review-track-file' bypasses this list.
-Binary files are always excluded."
+
+Binary files are always excluded, and there is no need to use these
+patterns as the sole exclusion mechanism. So don't write patterns to
+match *.so files, or *.pyc files."
   :type '(repeat regexp))
 
 (defcustom total-review-binary-extensions
@@ -187,8 +187,7 @@ pass this check still have to pass the content checks."
 (defcustom total-review-max-file-size (* 1024 1024)
   "Largest committed file in bytes to include in bulk tracking.
 
-Git knows the size before Emacs reads the contents.  To include a
-larger text file, select it with `total-review-track-file'."
+To include a larger text file, select it with `total-review-track-file'."
   :type 'natnum)
 
 (defcustom total-review-unreviewed-face nil
