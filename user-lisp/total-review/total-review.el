@@ -209,7 +209,11 @@ With nil, derive an underline from the default background color."
 (defvar total-review--db-filename nil)
 
 (defun total-review--db ()
-  "Open the database on first use or after a filename change."
+  "Return the open SQLite database connection, opening it if needed.
+
+Maintain a single cached connection to `total-review-database-file'.
+If the database is not open yet, or if `total-review-database-file'
+has changed, open the new file and ensure the `reviews' table exists."
   (unless (sqlite-available-p) (user-error "Emacs requires SQLite support"))
   (unless (and total-review--db
                (equal total-review--db-filename total-review-database-file))
@@ -227,22 +231,30 @@ With nil, derive an underline from the default background color."
   total-review--db)
 
 (defun total-review--relative-paths (root)
-  "Return all tracked paths in ROOT, including missing ones."
+  "Return all tracked relative paths in ROOT, including missing ones.
+
+A file stays tracked in the database even if it is deleted or absent
+on another branch, so this list can include paths that do not exist
+in the current working tree."
   (mapcar #'car (sqlite-select (total-review--db)
                                "SELECT DISTINCT path FROM reviews WHERE root=?"
                                (list root))))
 
 (defun total-review--tracked-p (root relative-path)
-  "Return non-nil if ROOT and RELATIVE-PATH have any stored version."
+  "Return non-nil if RELATIVE-PATH in ROOT is tracked in the database.
+
+A file counts as tracked as long as at least one version of it is
+stored, even if none of its lines are marked reviewed."
   (sqlite-select (total-review--db)
                  "SELECT 1 FROM reviews WHERE root=? AND path=? LIMIT 1"
                  (list root relative-path)))
 
 (defun total-review--pack-reviewed (reviewed)
-  "Pack the bool-vector REVIEWED into a unibyte string."
-  ;; Each byte holds eight lines.  Line 1 uses the high bit of the
-  ;; first byte, line 8 uses the low bit, and line 9 starts the next
-  ;; byte.  Unused bits in the last byte stay clear.
+  "Pack the bool-vector REVIEWED into a unibyte string for SQLite storage."
+  ;; SQLite stores each review as a raw binary BLOB rather than an Elisp
+  ;; bool-vector.  Pack eight lines into each byte (high bit first: line 1
+  ;; is the high bit of byte 0, line 8 is the low bit, and line 9 starts
+  ;; byte 1).  Any unused trailing bits in the last byte stay clear.
   (let ((packed-reviewed (make-string (ceiling (length reviewed) 8) 0)))
     (dotimes (i (length reviewed))
       (when (aref reviewed i)
@@ -253,9 +265,11 @@ With nil, derive an underline from the default background color."
     packed-reviewed))
 
 (defun total-review--unpack-reviewed (packed-reviewed line-count)
-  "Read LINE-COUNT review bits from PACKED-REVIEWED into a bool-vector."
-  ;; A clear bit can mean either an unreviewed line or unused space.
-  ;; The line count tells us where to stop reading the last byte.
+  "Unpack LINE-COUNT review bits from PACKED-REVIEWED into a bool-vector."
+  ;; Reconstruct the bool-vector from the packed SQLite BLOB.  Because
+  ;; bytes always come in multiples of 8 bits, the last byte may have
+  ;; clear padding bits that look identical to unreviewed lines.
+  ;; LINE-COUNT tells us how many bits actually belong to the file.
   (let ((reviewed (make-bool-vector line-count nil)))
     (dotimes (i line-count)
       (let ((byte (aref packed-reviewed (/ i 8)))
@@ -264,7 +278,10 @@ With nil, derive an underline from the default background color."
     reviewed))
 
 (defun total-review--db-put (root relative-path blob-id reviewed)
-  "Save and return REVIEWED for BLOB-ID at RELATIVE-PATH in ROOT."
+  "Save and return REVIEWED for BLOB-ID at RELATIVE-PATH in ROOT.
+
+Store the line count alongside the packed bit-vector so
+`total-review--db-get' knows how many bits to unpack."
   (sqlite-execute (total-review--db)
                   "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,CAST(? AS BLOB))"
                   (list root relative-path blob-id (length reviewed)
@@ -272,10 +289,11 @@ With nil, derive an underline from the default background color."
   reviewed)
 
 (defun total-review--db-get (root relative-path blob-id &optional expected-line-count)
-  "Return the review for ROOT, RELATIVE-PATH and BLOB-ID, or nil if absent.
+  "Return the review bool-vector for BLOB-ID at RELATIVE-PATH in ROOT, or nil.
 
-When EXPECTED-LINE-COUNT is non-nil, verify that the stored line count
-matches it."
+Look up the stored review for a specific committed version of a file.
+When EXPECTED-LINE-COUNT is non-nil, signal an error if the stored
+line count disagrees with it."
   (when-let* ((row (car (sqlite-select
                          (total-review--db)
                          "SELECT line_count, reviewed FROM reviews
@@ -283,8 +301,10 @@ matches it."
                          (list root relative-path blob-id)))))
     (let ((line-count (car row))
           (packed-reviewed (cadr row)))
-      ;; Several line counts can fit in the same number of bytes, so
-      ;; verify line-count directly when the caller knows the blob length.
+      ;; Because each packed byte holds up to 8 lines, several different
+      ;; line counts share the same byte length (e.g., 1 to 8 lines all
+      ;; take 1 byte).  Verify both the byte length and, when the caller
+      ;; knows the blob's length, the exact line count to catch corruption.
       (unless (and (natnump line-count) (stringp packed-reviewed)
                    (= (length packed-reviewed) (ceiling line-count 8))
                    (or (null expected-line-count) (= line-count expected-line-count)))
@@ -294,7 +314,11 @@ matches it."
 ;;; Committed files
 
 (defun total-review--git (directory &rest args)
-  "Run Git with ARGS in DIRECTORY and return its output as UTF-8 text."
+  "Run Git with ARGS in DIRECTORY and return its output as UTF-8 text.
+
+Pass `--literal-pathspecs' so special characters in file paths (such
+as globs or leading colons) are matched literally.  Signal an error
+if Git exits with a non-zero status."
   (let ((default-directory directory)
         (coding-system-for-read 'utf-8-unix)
         (coding-system-for-write 'utf-8-unix))
@@ -305,7 +329,10 @@ matches it."
       (buffer-string))))
 
 (defun total-review--root ()
-  "Find the local Git root for this buffer."
+  "Return the local Git root directory for the current buffer.
+
+The returned directory always ends with a trailing slash.  Signal a
+`user-error' for remote (TRAMP) buffers."
   (when (file-remote-p default-directory) (user-error "Local files only"))
   (file-name-as-directory
    (string-remove-suffix "\n" (total-review--git default-directory
@@ -313,18 +340,22 @@ matches it."
 
 (defun total-review--filename (root relative-path)
   "Return the absolute filename of RELATIVE-PATH under ROOT."
-  ;; Git allows a directory named ~.  Prefix the path with ./ so
-  ;; Emacs treats a leading tilde as part of the name.
+  ;; Normally `expand-file-name' treats a leading "~" as the user's home
+  ;; directory, ignoring ROOT.  Because Git allows files or directories
+  ;; literally named "~", prefix with "./" so the path stays under ROOT.
   (expand-file-name (concat "./" relative-path) root))
 
 (defun total-review--tree (root revision &optional relative-path include-sizes)
   "List regular files in ROOT at REVISION as (RELATIVE-PATH BLOB-ID SIZE) lists.
 
-When RELATIVE-PATH is non-nil, restrict the listing to that path.
-When INCLUDE-SIZES is non-nil, populate SIZE with the byte count;
-otherwise SIZE is nil."
-  ;; A path can contain spaces, tabs and even newlines.  Git's NUL
-  ;; separator keeps the name intact.
+Query Git's committed tree snapshot without touching the working
+directory, skipping symlinks and submodules.  When RELATIVE-PATH is
+non-nil, restrict the listing to that path.  When INCLUDE-SIZES is
+non-nil, populate SIZE with the byte count; otherwise SIZE is nil."
+  ;; Git's `ls-tree' normally quotes unusual filenames and separates
+  ;; entries with newlines, which breaks if a filename itself contains
+  ;; a newline.  Using `-z' separates entries with NUL bytes and emits
+  ;; raw filenames, with a single tab separating metadata from the path.
   (let* ((flags (if include-sizes "-rzl" "-rz"))
          (path-args (when relative-path (list relative-path)))
          (output (apply #'total-review--git root "ls-tree" flags revision "--" path-args))
@@ -340,12 +371,17 @@ otherwise SIZE is nil."
                   result)))))))
 
 (defun total-review--blob-id (root relative-path revision)
-  "Return the blob ID for RELATIVE-PATH in ROOT at REVISION, if present."
+  "Return the blob ID for RELATIVE-PATH in ROOT at REVISION, or nil.
+
+Return nil if RELATIVE-PATH is not a regular file at REVISION (for
+example, if it was deleted, is a directory, or is a symlink)."
   (cadr (assoc relative-path (total-review--tree root revision relative-path))))
 
 (defun total-review--content (root blob-id)
   "Read BLOB-ID in ROOT as text with LF line endings."
-  ;; Normalize CRLF to match Emacs's usual decoding.
+  ;; Emacs decodes CRLF files to LF in buffers, whereas `git cat-file'
+  ;; outputs the raw committed bytes.  Normalize CRLF to LF here so
+  ;; committed text matches buffer text when diffing.
   (string-replace "\r\n" "\n" (total-review--git root "cat-file" "blob" blob-id)))
 
 (defun total-review--line-count (content)
@@ -360,8 +396,10 @@ POSIX and Git consider \\n to be a line terminator that comes at the end of a li
 (defun total-review--diff-hunks (old-content new-content)
   "Return changed spans between OLD-CONTENT and NEW-CONTENT as a list of hunks.
 
-Each hunk is (OLD-INDEX OLD-COUNT NEW-INDEX NEW-COUNT), where
-OLD-INDEX and NEW-INDEX are zero-based line offsets where the
+To find which lines stayed unchanged between two versions of a file,
+run `git diff --no-index -U0' and parse only its `@@' hunk headers.
+Each returned hunk is (OLD-INDEX OLD-COUNT NEW-INDEX NEW-COUNT),
+where OLD-INDEX and NEW-INDEX are zero-based line offsets where the
 changed span begins."
   (let* ((coding-system-for-write 'utf-8-unix)
          (coding-system-for-read 'utf-8-unix)
@@ -381,12 +419,31 @@ changed span begins."
           (goto-char (point-min))
           (unless (re-search-forward "^@@ " nil t) (error "Missing Git hunk"))
           (beginning-of-line)
-          ;; Git numbers lines from one.  In @@ -5,2 +5,3 @@ the old span
-          ;; starts at line 5 and covers two lines; an omitted count means
-          ;; one.  A count of zero names the line BEFORE the gap, so -0,0
-          ;; describes an insertion at the very beginning.  Convert each
-          ;; start to a zero-based offset so callers don't need to know
-          ;; about Git's 1-based/0-count quirk.
+          ;; Unified diff hunk headers (with -U0) have the form:
+          ;;
+          ;;   @@ -OLD-START[,OLD-COUNT] +NEW-START[,NEW-COUNT] @@
+          ;;
+          ;; "-" is the old file, "+" is the new file, and line numbers
+          ;; are 1-based.  An omitted count means 1 (so "-2" is "-2,1").
+          ;;
+          ;; When COUNT > 0, START is the first line of the changed span,
+          ;; so its 0-based index is (1- START).  When COUNT = 0 (pure
+          ;; insertion or deletion), there is no span on that side, so
+          ;; Git reports START as the 1-based line immediately BEFORE
+          ;; the gap (or 0 at the very top of the file).  That number
+          ;; equals the count of preceding lines, so START is already the
+          ;; 0-based index where the gap begins.
+          ;;
+          ;; Examples -> (OLD-INDEX OLD-COUNT NEW-INDEX NEW-COUNT):
+          ;;   @@ -0,0 +1 @@     -> (0 0 0 1)  insert 1 line at top
+          ;;   @@ -1,0 +2,2 @@   -> (1 0 1 2)  insert 2 lines after line 1
+          ;;   @@ -1 +0,0 @@     -> (0 1 0 0)  delete line 1
+          ;;   @@ -2,2 +1,0 @@   -> (1 2 1 0)  delete lines 2-3
+          ;;   @@ -2 +2 @@       -> (1 1 1 1)  replace line 2 with 1 line
+          ;;   @@ -5,2 +5,3 @@   -> (4 2 4 3)  replace lines 5-6 with 3 lines
+          ;;
+          ;; Converting to 0-based offsets here keeps Git's 1-based and
+          ;; 0-count quirks out of `total-review--line-map'.
           (while (re-search-forward
                   (rx bol "@@ -" (group (+ digit)) (opt "," (group (+ digit)))
                       " +" (group (+ digit)) (opt "," (group (+ digit))) " @@")
@@ -419,8 +476,10 @@ Examples (where old lines are \"a\", \"b\", \"c\"):
          (line-map (make-vector new-line-count nil))
          (old-offset 0)
          (new-offset 0))
-    ;; With zero context, the gaps between hunks are unchanged.
-    ;; Copy each gap into line-map, then skip past both changed spans.
+    ;; Because `git diff -U0' reports only changed lines, every stretch
+    ;; of lines outside a hunk is unchanged.  Walk through both files:
+    ;; record the matching old line numbers for each unchanged stretch,
+    ;; then advance past the hunk (leaving changed or new lines as nil).
     (unless (equal old-content new-content)
       (pcase-dolist (`(,old-index ,old-count ,new-index ,new-count)
                      (total-review--diff-hunks old-content new-content))
@@ -439,14 +498,19 @@ Examples (where old lines are \"a\", \"b\", \"c\"):
 ;;; Review history
 
 (defun total-review--transfer (old-reviewed line-map reviewed &optional threshold)
-  "Copy set bits from OLD-REVIEWED into REVIEWED using LINE-MAP.
+  "Merge reviewed bits from OLD-REVIEWED into REVIEWED via LINE-MAP.
 
-When THRESHOLD is non-nil, transfer only if unchanged lines meet that
-similarity percentage.  Return non-nil if the version qualifies, even
-if its lines were already reviewed."
-  ;; A manual transfer compares versions of different lengths.  Divide
-  ;; the unchanged count by the longer length so both additions and
-  ;; deletions count against the percentage threshold.
+Modify REVIEWED in place, setting bits for unchanged lines that were
+reviewed in OLD-REVIEWED without clearing existing marks.
+
+When THRESHOLD is non-nil, perform the transfer only if unchanged
+lines account for at least THRESHOLD percent of the longer version.
+Return non-nil if the version meets THRESHOLD (or if THRESHOLD is
+nil), even if no bits in REVIEWED are modified; otherwise return nil."
+  ;; When recovering history across heavily edited versions, the two
+  ;; files may have very different lengths.  Divide unchanged lines by
+  ;; the longer file's length so both large additions and large
+  ;; deletions lower the similarity percentage.
   (when (or (null threshold)
             (>= (* 100 (cl-count-if #'identity line-map))
                 (* threshold (max (length old-reviewed) (length reviewed)))))
@@ -459,10 +523,15 @@ if its lines were already reviewed."
     (root relative-path blob-id content &optional preview)
   "Initialize a new HEAD review for RELATIVE-PATH in ROOT from BLOB-ID and CONTENT.
 
-With PREVIEW non-nil, return the initial review without saving it."
-  ;; A merge can have several parents.  Try them in Git order and stop
-  ;; at the first stored review, even if every bit is clear.  Looking
-  ;; further could restore marks the reviewer deliberately cleared.
+When a tracked file is edited and committed, its new blob has no
+stored review yet.  Build a fresh review by inheriting reviewed
+lines from the first parent commit that has a stored review, then
+save it to the database.  With PREVIEW non-nil, return the initial
+review without saving it."
+  ;; A merge commit can have several parents.  Check them in Git's
+  ;; parent order and stop at the first parent that has a stored review,
+  ;; even if all of its lines are unreviewed.  Continuing to later
+  ;; parents could resurrect marks the reviewer deliberately cleared.
   (let ((reviewed (make-bool-vector (total-review--line-count content) nil))
         (commit-ids-text (total-review--git root "rev-list" "--parents" "-1" "HEAD")))
     (cl-loop for parent-commit-id in (cdr (split-string commit-ids-text))
@@ -479,19 +548,28 @@ With PREVIEW non-nil, return the initial review without saving it."
     (if preview reviewed (total-review--db-put root relative-path blob-id reviewed))))
 
 (defun total-review--head-review (root relative-path blob-id &optional content)
-  "Read or initialize BLOB-ID for tracked RELATIVE-PATH in ROOT.
+  "Return the review bool-vector for BLOB-ID at RELATIVE-PATH in ROOT.
 
-When CONTENT is non-nil, use it instead of reading BLOB-ID from Git."
+If a review for BLOB-ID is already in the database, return it.
+Otherwise, initialize and save a new review by inheriting unchanged
+reviewed lines from HEAD's parent commit.  When CONTENT is non-nil,
+use it instead of reading BLOB-ID from Git."
   (or (total-review--db-get root relative-path blob-id
                             (and content (total-review--line-count content)))
       (total-review--transfer-or-create-new-head-review
        root relative-path blob-id (or content (total-review--content root blob-id)))))
 
 (defun total-review--view ()
-  "Return the current review view, or nil for an untracked file."
-  ;; A checkout can change HEAD without touching this buffer.  Read
-  ;; the committed version and compare it with the buffer once per
-  ;; command.  The resulting view lasts only as long as the command.
+  "Return a (ROOT RELATIVE-PATH BLOB-ID REVIEWED LINE-MAP) list for this buffer.
+
+Commands need both the file's committed review state and a mapping
+from the live buffer's lines back to HEAD so unsaved local edits are
+not marked or underlined.  Return nil if the file is untracked or
+absent from HEAD.  Signal a `user-error' if the buffer is not
+visiting a file."
+  ;; Switching branches or committing outside Emacs can change HEAD
+  ;; without modifying this buffer.  Re-read HEAD and recompute the
+  ;; diff once per command; the resulting view is discarded afterward.
   (unless buffer-file-name (user-error "Visit a tracked file first"))
   (let* ((root (total-review--root))
          (relative-path (file-relative-name buffer-file-name root))
@@ -511,11 +589,17 @@ When CONTENT is non-nil, use it instead of reading BLOB-ID from Git."
 
 ;;;###autoload
 (defun total-review-transfer-history (&optional threshold)
-  "Merge reviews from similar versions of this file into HEAD.
+  "Merge reviews from similar historical versions of this file into HEAD.
 
-The default THRESHOLD is 80 percent.  With a prefix argument,
-prompt for the similarity percentage.  Historical reviews can
-restore lines that were manually marked unreviewed."
+Normally, review progress only carries forward automatically from a
+commit's immediate parent.  Use this command after a rebase,
+cherry-pick, or branch switch to recover reviewed lines from any
+previously reviewed version stored in the database.
+
+Only historical versions where at least THRESHOLD percent of lines
+are unchanged qualify (default 80).  With a prefix argument, prompt
+for THRESHOLD.  Recovering history is additive and can restore lines
+that were manually marked unreviewed."
   (interactive (list (when current-prefix-arg (read-number "Similarity (%): " 80))))
   (setq threshold (or threshold 80))
   (unless (<= 0 threshold 100) (user-error "Expected 0 to 100"))
@@ -561,8 +645,9 @@ restore lines that were manually marked unreviewed."
 
 (defun total-review--update-face (&optional _theme)
   "Update `total-review-auto-unreviewed' to contrast with the default background."
-  ;; Several themes can be enabled together.  The theme hook names
-  ;; one of them, but the displayed background reflects all of them.
+  ;; Emacs allows multiple themes to be enabled at once.  Theme hooks
+  ;; only pass the theme being toggled, so ignore _THEME and read the
+  ;; effective default background color directly.
   (let* ((background (face-background 'default nil t))
          (rgb (and background (color-name-to-rgb background))))
     (set-face-attribute
@@ -584,10 +669,16 @@ restore lines that were manually marked unreviewed."
   (total-review--draw (total-review--view)))
 
 (defun total-review--draw (view)
-  "Underline pending lines in VIEW and return the start of each group."
-  ;; An empty line still has a newline character.  Include it in the
-  ;; same overlay as the surrounding unreviewed lines so the underline
-  ;; and the region background apply to the same buffer text.
+  "Highlight unreviewed lines in VIEW and return each group's start position.
+
+Cancel any pending refresh timer and clear existing review overlays
+first.  When VIEW is non-nil, place an overlay over each contiguous
+run of unchanged unreviewed lines and return a list of their
+starting buffer positions in order."
+  ;; Contiguous unreviewed lines are grouped into a single overlay so
+  ;; navigation commands can jump by group.  An empty line still has a
+  ;; newline character; including it in the same overlay keeps the
+  ;; visual highlight and region selection aligned.
   (total-review--cancel)
   (total-review--clear)
   (when view
@@ -615,7 +706,8 @@ restore lines that were manually marked unreviewed."
 
 (defun total-review--percent (reviewed-count line-count)
   "Return the percentage of LINE-COUNT covered by REVIEWED-COUNT."
-  ;; An empty file has no lines left to review.
+  ;; Avoid division by zero on empty files; with zero lines remaining,
+  ;; the file is considered 100% reviewed.
   (if (zerop line-count) 100.0 (/ (* 100.0 reviewed-count) line-count)))
 
 (defun total-review--show-progress (reviewed)
@@ -630,17 +722,26 @@ restore lines that were manually marked unreviewed."
 (defun total-review-progress ()
   "Show how much of this file's HEAD version has been reviewed.
 
-Local edits can hide committed lines.  They still count toward
-the total, just as they do in the project report."
+Progress is always measured against the committed HEAD version.
+Unsaved local edits can hide committed lines in the buffer, but
+those lines still count toward the total, matching
+`total-review-report'."
   (interactive)
   (total-review--show-progress
    (or (nth 3 (total-review--view))
        (user-error "No tracked HEAD file"))))
 
 (defun total-review--mark (value)
-  "Set the committed lines touched by the region or point to VALUE."
-  ;; The region ends between characters.  Its last character belongs
-  ;; to the preceding line when the region ends at a line beginning.
+  "Set the committed lines touched by the region or point to VALUE.
+
+Map buffer lines at point (or within the active region) back to HEAD
+via the current view, update their bits in the review vector, save to
+the database, and refresh all visiting buffers.  Unsaved or modified
+lines have no HEAD counterpart and are ignored."
+  ;; In Emacs, an active region ends between characters.  When a region
+  ;; ends at column 0 of the next line (such as after selecting whole
+  ;; lines), stepping back one character excludes that trailing line so
+  ;; it is not unintentionally marked.
   (pcase-let* ((view (or (total-review--view) (user-error "No tracked HEAD file")))
                (`(,root ,relative-path ,blob-id ,reviewed ,line-map) view)
                (active (use-region-p))
@@ -668,7 +769,10 @@ the total, just as they do in the project report."
 (defun total-review-next-unreviewed (&optional backward)
   "Visit the next unreviewed group, wrapping within the accessible text.
 
-With BACKWARD, visit the preceding group."
+Unreviewed lines are grouped into contiguous runs; this command
+jumps to the start of the next run after point (or wraps to the
+first run if none follow).  With BACKWARD non-nil, visit the
+preceding group instead."
   (interactive)
   (unless total-review-mode (user-error "Enable total-review-mode first"))
   (let* ((starts (cl-remove-if-not (lambda (pos) (<= (point-min) pos (point-max)))
@@ -696,10 +800,14 @@ With BACKWARD, visit the preceding group."
     (setq total-review--timer nil)))
 
 (defun total-review--auto-refresh (&optional buffer)
-  "Refresh BUFFER or the current buffer without signaling errors."
-  ;; A save can succeed even when Git or SQLite is unavailable.  Remove
-  ;; stale underlines and report the problem.  An explicit refresh still
-  ;; raises the original error.
+  "Refresh BUFFER or the current buffer without signaling errors.
+
+Used by background hooks (saving, reverting, idle timers, and window
+switches) so a transient Git or SQLite failure never interrupts
+editing."
+  ;; A file save can succeed even when Git or SQLite is temporarily
+  ;; unavailable.  Remove stale underlines and report the problem as a
+  ;; message; an explicit `total-review-refresh' still signals the error.
   (when (buffer-live-p (or buffer (current-buffer)))
     (with-current-buffer (or buffer (current-buffer))
       (when total-review-mode
@@ -712,8 +820,9 @@ With BACKWARD, visit the preceding group."
 
 (defun total-review--schedule (_beg _end _old-length)
   "Schedule a buffer refresh after one idle second."
-  ;; Typing already restarts Emacs's idle clock.  One pending timer
-  ;; therefore covers a whole sequence of edits.
+  ;; Re-running `git diff' on every keystroke would slow down typing.
+  ;; Because typing restarts Emacs's idle clock, a single 1-second idle
+  ;; timer batches a whole burst of edits into one refresh.
   (unless total-review--timer
     (setq total-review--timer
           (run-with-idle-timer 1 nil #'total-review--auto-refresh (current-buffer)))))
@@ -772,10 +881,13 @@ Use `total-review-track-file' to begin tracking a new path."
 (defun total-review--sync (root &optional relative-path view)
   "Update visiting buffers for ROOT, optionally limited to RELATIVE-PATH.
 
-When VIEW is non-nil, reuse it when redrawing the current buffer."
-  ;; Marking changes only the review bits, so the current buffer can
-  ;; reuse its view.  Another buffer may have different unsaved edits
-  ;; and needs its own comparison.
+After tracking, untracking, resetting, or marking lines, open
+buffers for those files may have stale overlays or mode state.  Sync
+all matching buffers with the database.  When VIEW is non-nil, reuse
+it when redrawing the current buffer without re-running Git."
+  ;; Marking lines only flips review bits, so the current buffer can
+  ;; reuse its already-computed view.  Other open buffers may have
+  ;; different unsaved edits and need their own comparison against HEAD.
   (let ((source (current-buffer)))
     (dolist (buffer (buffer-list))
       (with-current-buffer buffer
@@ -793,13 +905,16 @@ When VIEW is non-nil, reuse it when redrawing the current buffer."
 ;;; Tracking
 
 (defun total-review--inspect (root relative-path blob-id size explicit)
-  "Return a line count for RELATIVE-PATH in ROOT, or a reason to skip it.
+  "Inspect RELATIVE-PATH in ROOT; return its line count or a skip reason.
 
-Check SIZE and RELATIVE-PATH before inspecting BLOB-ID.  When EXPLICIT
-is non-nil, bypass bulk size and pattern exclusions while still
-rejecting binary files."
-  ;; A project can contain huge assets, so check size and path metadata
-  ;; before loading the blob contents.
+Before tracking a file, verify that it is a reviewable text file.
+Return an integer line count if it qualifies, or a human-readable
+string explaining why it was excluded.  When EXPLICIT is non-nil
+(single-file tracking), ignore bulk size and pattern exclusions
+while still rejecting binary files."
+  ;; Repositories often contain large binary assets.  Check cheap
+  ;; metadata first (file size, path patterns, extension, and
+  ;; .gitattributes) before loading the full blob contents from Git.
   (let ((case-fold-search t))
     (cond
      ((and (not explicit) (> size total-review-max-file-size))
@@ -834,17 +949,20 @@ rejecting binary files."
          (t (total-review--line-count content))))))))
 
 (defun total-review--track (root &optional relative-paths explicit preview)
-  "Track RELATIVE-PATHS in ROOT and return the skipped paths with their reasons.
+  "Track RELATIVE-PATHS in ROOT and return skipped paths with reasons.
 
-Without RELATIVE-PATHS, consider every regular file in HEAD.  EXPLICIT means
-the user picked one file.  PREVIEW runs the same checks without
-adding any files."
+Inspect candidate files from HEAD, prompt for confirmation if
+needed, and insert initial unreviewed entries into the database.
+Without RELATIVE-PATHS, consider every regular file in HEAD.
+EXPLICIT means the user picked a single file (bypassing bulk
+exclusions and confirmation, and signaling an error if binary).
+PREVIEW runs all checks without prompting or writing to the database."
   (let ((existing-count 0) pending-files skipped)
-    ;; Count first so the question describes exactly what will change.
-    ;;
-    ;; Each new file needs only a path, a blob ID and a line count.
-    ;; Keep those three values until the user answers, then open the
-    ;; write transaction.  No file needs a second inspection.
+    ;; Inspect every candidate up front so the confirmation prompt can
+    ;; report exact counts (new, already tracked, skipped).  Each new
+    ;; file needs only a path, a blob ID, and a line count; keeping
+    ;; those three values lets us write them in one transaction without
+    ;; inspecting any file twice.
     (pcase-dolist (`(,relative-path ,blob-id ,size) (total-review--tree root "HEAD" nil t))
       (when (or (null relative-paths) (member relative-path relative-paths))
         (if (total-review--tracked-p root relative-path)
@@ -891,10 +1009,11 @@ The listing leaves review data alone."
 
 ;;;###autoload
 (defun total-review-track-project ()
-  "Track the reviewable files currently in HEAD.
+  "Track all reviewable files currently committed in HEAD.
 
-The set of paths grows only when you ask.  Run this command again
-to pick up new files.  Existing reviews are preserved."
+Prompt for confirmation before adding new files, and display any
+excluded files in a temporary buffer.  Existing reviews are
+preserved; run this command again later to pick up newly added files."
   (interactive)
   (when-let* ((skipped (total-review--track (total-review--root))))
     (total-review--show-skipped skipped)))
@@ -912,9 +1031,11 @@ to pick up new files.  Existing reviews are preserved."
     (total-review--track root (total-review--dired-relative-paths root))))
 
 (defun total-review--read-relative-path (root prompt relative-paths &optional multiple)
-  "Read one of RELATIVE-PATHS in ROOT with PROMPT, defaulting to the visited path.
+  "Prompt for one of RELATIVE-PATHS in ROOT using PROMPT.
 
-With MULTIPLE non-nil, return a list of distinct paths."
+Default to the current buffer's file when it is among the
+candidates, and annotate paths that are missing from disk.  With
+MULTIPLE non-nil, allow selecting several distinct paths at once."
   (unless relative-paths (user-error "No candidate files"))
   (let* ((visited-relative-path
           (and buffer-file-name (file-relative-name buffer-file-name root)))
@@ -929,8 +1050,9 @@ With MULTIPLE non-nil, return a list of distinct paths."
       (if (not multiple)
           (completing-read prompt relative-paths nil t nil nil
                            default-relative-path)
-        ;; A path can contain commas, so check that the completion separator
-        ;; won't split any of the candidates before asking for a selection.
+        ;; `completing-read-multiple' splits input on commas by default.
+        ;; If any candidate path contains a comma, pick a fallback
+        ;; separator that does not appear in any path and tell the user.
         (let ((crm-separator crm-separator))
           (when (cl-some (lambda (relative-path)
                            (string-match-p crm-separator relative-path))
@@ -959,10 +1081,14 @@ With MULTIPLE non-nil, return a list of distinct paths."
 (defun total-review--forget (delete &optional scope)
   "Clear saved progress for SCOPE, removing tracking too with DELETE.
 
-SCOPE is t for one path, `multiple' for names chosen together,
-`dired' for marked files, or nil for the project."
-  ;; A path can have reviews on several branches.  Clear every version
-  ;; so a later history transfer cannot resurrect old marks.
+When DELETE is nil, reset stored review bits to unreviewed while
+keeping the files tracked.  When DELETE is non-nil, erase the
+database rows completely so the files are no longer tracked.  SCOPE
+is t for one prompted path, `multiple' for several prompted paths,
+`dired' for files marked in Dired, or nil for the whole project."
+  ;; A tracked path can have stored reviews for multiple historical
+  ;; blobs across branches.  Reset or delete every stored version so a
+  ;; later `total-review-transfer-history' cannot resurrect old marks.
   (let* ((root (total-review--root))
          (action (if delete "Untrack" "Reset"))
          (tracked-relative-paths (total-review--relative-paths root))
@@ -980,10 +1106,10 @@ SCOPE is t for one path, `multiple' for names chosen together,
                          root (concat action ": ")
                          tracked-relative-paths))))
             (_ tracked-relative-paths)))
-         ;; A reset has work to do only if some version has a set bit.
-         ;;
-         ;; An empty review still tracks the path, so always include
-         ;; it when the user wants to remove tracking altogether.
+         ;; A reset only applies to paths that actually have at least
+         ;; one reviewed line.  An untrack (DELETE) must also include
+         ;; paths with zero reviewed lines, since an all-zero row still
+         ;; marks the path as tracked.
          (relative-paths
           (if delete selected-relative-paths
             (cl-intersection
@@ -1080,13 +1206,17 @@ confirming removal of their history across branches."
 (defun total-review--project-reviews (root function)
   "Call FUNCTION with relative path, blob ID, and review for each tracked file in ROOT.
 
-Return (ABSENT ERRORS), where ABSENT is a list of tracked paths missing
-from HEAD and ERRORS is a list of formatted error strings."
-  ;; Both the report and random navigation start with committed lines.
-  ;; A single tree listing identifies the versions in HEAD; only new
-  ;; versions need Git contents to initialize their review.  Collect
-  ;; errors rather than aborting so one unreadable review does not hide
-  ;; the rest of the project.
+Walk every tracked path in ROOT that exists in HEAD, loading or
+initializing its HEAD review and passing (RELATIVE-PATH BLOB-ID
+REVIEWED) to FUNCTION.  Return (ABSENT ERRORS), where ABSENT is a
+list of tracked paths missing from HEAD and ERRORS is a list of
+formatted error strings."
+  ;; Both the project report and random-line navigation need HEAD's
+  ;; review state for every tracked file.  Fetch the HEAD tree once to
+  ;; map paths to blob IDs, and only read blob contents from Git when a
+  ;; file has a new version without a stored review.  Collect per-file
+  ;; errors instead of aborting so one bad row does not hide the rest
+  ;; of the project.
   (let ((tree (make-hash-table :test #'equal)) absent-relative-paths errors)
     (pcase-dolist (`(,relative-path ,blob-id _) (total-review--tree root "HEAD"))
       (puthash relative-path blob-id tree))
@@ -1108,10 +1238,13 @@ from HEAD and ERRORS is a list of formatted error strings."
 (defun total-review--pending-lines (root filename blob-id reviewed)
   "Return one-based working line numbers in FILENAME still awaiting review.
 
-Compare BLOB-ID in ROOT against the live buffer or file on disk
-and return unchanged lines whose bit is clear in REVIEWED."
-  ;; A committed line can disappear during editing, so compare against
-  ;; the live buffer when possible.
+A file's review state is stored against its committed HEAD blob, but
+the user may have unsaved edits in Emacs or on disk.  Compare
+BLOB-ID in ROOT against the live buffer (or file on disk) and return
+the current line numbers of unchanged lines whose bit is clear in
+REVIEWED."
+  ;; Prefer the live buffer over the file on disk so unsaved edits
+  ;; that modified or deleted a committed line are respected.
   (let ((buffer (get-file-buffer filename)))
     (when (or buffer (and (file-regular-p filename) (file-readable-p filename)
                           (file-in-directory-p filename root)))
@@ -1131,10 +1264,18 @@ and return unchanged lines whose bit is clear in REVIEWED."
                  when (and old-line (not (aref reviewed (1- old-line)))) collect line)))))
 
 (defun total-review--random-target (root)
-  "Choose a (FILENAME . LINE) uniformly among eligible lines in ROOT."
-  ;; Imagine numbering all pending lines across the project.  We can
-  ;; pick a number and locate its file using only the counts in SQLite.
-  ;; The actual line numbers can wait until we know which file to open.
+  "Choose a (FILENAME . LINE) uniformly among eligible lines in ROOT.
+
+Pick uniformly across all unchanged, unreviewed lines in the project
+without diffing every file up front.  Signal a `user-error' if no
+unchanged unreviewed lines remain."
+  ;; Diffing every file in a large repository just to pick one random
+  ;; line would be slow.  Instead, use two-stage rejection sampling:
+  ;;
+  ;; 1. Weight each file by its committed pending line count from
+  ;;    SQLite and pick a random global slot to select a file.
+  ;; 2. Diff only that chosen file to find its surviving unchanged
+  ;;    pending lines, caching the result in case we land on it again.
   (let ((total-pending-count 0) candidates target)
     (let ((errors
            (cadr (total-review--project-reviews
@@ -1153,12 +1294,12 @@ and return unchanged lines whose bit is clear in REVIEWED."
         (while (>= index (caar rest))
           (cl-decf index (caar rest))
           (setq rest (cdr rest)))
-        ;; Some of the file's pending lines may be gone.
-        ;;
-        ;; Give each surviving line one slot at the front of this
-        ;; file's range.  If we picked an empty slot, discard all
-        ;; empty slots for this file and draw again across the project.
-        ;; Each retry reduces the count and keeps the remaining odds equal.
+        ;; Unsaved edits may have modified or deleted some of this
+        ;; file's pending lines, leaving fewer surviving lines than its
+        ;; committed pending count.  Assign surviving lines to the front
+        ;; of the file's slot range; if the chosen slot falls past the
+        ;; end, shrink this file's weight to its actual surviving count
+        ;; and draw again.  This keeps every surviving line equally likely.
         (pcase-let* ((`(,pending-count ,filename ,blob-id ,reviewed ,cached-lines) (car rest))
                      (lines (or cached-lines
                                 (total-review--pending-lines root filename blob-id reviewed))))
@@ -1208,9 +1349,9 @@ Unsaved edits count when deciding which lines are still present."
 
 (defun total-review--render-report (&rest _revert-args)
   "Rebuild the report in the current buffer."
-  ;; Each row holds the numbers shown in the report followed by the
-  ;; relative path.  Keeping numbers unformatted until the last step
-  ;; lets us sort percentages and counts by their actual values.
+  ;; Build each row with raw numeric values before formatting them into
+  ;; columns so clicking a header sorts counts and percentages
+  ;; numerically rather than alphabetically.
   (let* ((inhibit-read-only t)
          (root default-directory)
          (total-line-count 0) (total-reviewed-count 0) report-rows
@@ -1284,9 +1425,11 @@ Unsaved edits count when deciding which lines are still present."
 (defun total-review-report ()
   "Show committed review progress for this Git project.
 
-Local edits leave the totals alone.  Choose a heading to sort,
-or a path to visit its first unreviewed group.  Use `revert-buffer'
-to refresh the report without losing the sort order."
+Display a per-file and project-wide summary of reviewed versus
+pending lines in HEAD; unsaved local edits do not affect these
+totals.  Choose a column heading to sort, choose a path to visit its
+first unreviewed group, or use `revert-buffer' to refresh the report
+without losing the sort order."
   (interactive)
   (let ((root (total-review--root)))
     (pop-to-buffer (get-buffer-create (format "*Total Review %s*" root)))
