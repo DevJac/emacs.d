@@ -1251,4 +1251,5 @@ to refresh the report without losing the sort order."
     (total-review--render-report)))
 
 (provide 'total-review)
+
 ;;; total-review.el ends here

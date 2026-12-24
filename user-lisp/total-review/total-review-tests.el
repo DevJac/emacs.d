@@ -566,4 +566,5 @@
         (should (= 2 (length (total-review--relative-paths root))))))))
 
 (provide 'total-review-tests)
+
 ;;; total-review-tests.el ends here
