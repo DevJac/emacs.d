@@ -357,59 +357,81 @@ POSIX and Git consider \\n to be a line terminator that comes at the end of a li
 
 ;;; Line correspondence
 
-(defun total-review--line-map (old-content new-content)
-  "Map each line of NEW-CONTENT to its unchanged line in OLD-CONTENT.
+(defun total-review--diff-hunks (old-content new-content)
+  "Return changed spans between OLD-CONTENT and NEW-CONTENT as a list of hunks.
 
-Return a vector indexed by zero-based new line number whose elements
-are one-based old line numbers, or nil for new or changed lines.
-For example, inserting a line between two existing lines gives [1 nil 2]."
+Each hunk is (OLD-INDEX OLD-COUNT NEW-INDEX NEW-COUNT), where
+OLD-INDEX and NEW-INDEX are zero-based line offsets where the
+changed span begins."
+  (let* ((coding-system-for-write 'utf-8-unix)
+         (coding-system-for-read 'utf-8-unix)
+         (temp-directory (make-temp-file "total-review-" t))
+         (default-directory temp-directory)
+         hunks)
+    (unwind-protect
+        (with-temp-buffer
+          (write-region old-content nil "old" nil 'silent)
+          (write-region new-content nil "new" nil 'silent)
+          (unless (eq 1 (call-process "git" nil '(t nil) nil "diff"
+                                      "--no-index" "--no-color" "--no-ext-diff"
+                                      "--no-textconv" "--text" "--inter-hunk-context=0"
+                                      "-U0" "--"
+                                      "old" "new"))
+            (error "Could not compare review versions"))
+          (goto-char (point-min))
+          (unless (re-search-forward "^@@ " nil t) (error "Missing Git hunk"))
+          (beginning-of-line)
+          ;; Git numbers lines from one.  In @@ -5,2 +5,3 @@ the old span
+          ;; starts at line 5 and covers two lines; an omitted count means
+          ;; one.  A count of zero names the line BEFORE the gap, so -0,0
+          ;; describes an insertion at the very beginning.  Convert each
+          ;; start to a zero-based offset so callers don't need to know
+          ;; about Git's 1-based/0-count quirk.
+          (while (re-search-forward
+                  (rx bol "@@ -" (group (+ digit)) (opt "," (group (+ digit)))
+                      " +" (group (+ digit)) (opt "," (group (+ digit))) " @@")
+                  nil t)
+            (let* ((old-start (string-to-number (match-string 1)))
+                   (old-count (string-to-number (or (match-string 2) "1")))
+                   (new-start (string-to-number (match-string 3)))
+                   (new-count (string-to-number (or (match-string 4) "1")))
+                   (old-index (if (zerop old-count) old-start (1- old-start)))
+                   (new-index (if (zerop new-count) new-start (1- new-start))))
+              (push (list old-index old-count new-index new-count) hunks))))
+      (delete-directory temp-directory t))
+    (nreverse hunks)))
+
+(defun total-review--line-map (old-content new-content)
+  "Return a vector mapping each line of NEW-CONTENT to OLD-CONTENT.
+
+Entry i corresponds to line i+1 of NEW-CONTENT and holds its
+unchanged 1-based line number in OLD-CONTENT, or nil if the line
+was added or modified.
+
+Examples (where old lines are \"a\", \"b\", \"c\"):
+  [1 2 3]         — all three lines are unchanged.
+  [1 nil 2 3]     — a new line was inserted between \"a\" and \"b\".
+  [2 3]           — \"a\" was deleted; new line 1 was old line 2.
+  [1 nil 3]       — \"b\" was edited; \"a\" and \"c\" are unchanged.
+  [nil 1 2 3 nil] — lines were added at the start and end.
+  []              — NEW-CONTENT is empty."
   (let* ((new-line-count (total-review--line-count new-content))
          (line-map (make-vector new-line-count nil))
-         (old-offset 0) (new-offset 0))
+         (old-offset 0)
+         (new-offset 0))
+    ;; With zero context, the gaps between hunks are unchanged.
+    ;; Copy each gap into line-map, then skip past both changed spans.
     (unless (equal old-content new-content)
-      (let* ((coding-system-for-write 'utf-8-unix)
-             (coding-system-for-read 'utf-8-unix)
-             (temp-directory (make-temp-file "total-review-" t))
-             (default-directory temp-directory))
-        (unwind-protect
-            (with-temp-buffer
-              (write-region old-content nil "old" nil 'silent)
-              (write-region new-content nil "new" nil 'silent)
-              (unless (eq 1 (call-process "git" nil '(t nil) nil "diff"
-                                          "--no-index" "--no-color" "--no-ext-diff"
-                                          "--no-textconv" "--text" "--inter-hunk-context=0"
-                                          "-U0" "--"
-                                          "old" "new"))
-                (error "Could not compare review versions"))
-              (goto-char (point-min))
-              (unless (re-search-forward "^@@ " nil t) (error "Missing Git hunk"))
-              (beginning-of-line)
-              ;; Each hunk describes one changed span.
-              ;;
-              ;; Git numbers lines from one.  In @@ -5,2 +5,3 @@ the old
-              ;; span starts at line 5 and covers two lines.  Its replacement
-              ;; starts at new line 5 and covers three.  An omitted count
-              ;; means one.  A count of zero names the line BEFORE the gap,
-              ;; so -0,0 describes an insertion at the very beginning.
-              ;;
-              ;; With zero context the gaps between hunks are unchanged.
-              ;; Each offset counts lines consumed on its side.  Copy the
-              ;; gap into the map, then skip both changed spans.
-              (while (re-search-forward
-                      (rx bol "@@ -" (group (+ digit)) (opt "," (group (+ digit)))
-                          " +" (group (+ digit)) (opt "," (group (+ digit))) " @@")
-                      nil t)
-                (let* ((old-start (string-to-number (match-string 1)))
-                       (old-count (string-to-number (or (match-string 2) "1")))
-                       (new-start (string-to-number (match-string 3)))
-                       (new-count (string-to-number (or (match-string 4) "1")))
-                       (gap (- (if (zerop old-count) old-start (1- old-start)) old-offset)))
-                  (unless (= gap (- (if (zerop new-count) new-start (1- new-start)) new-offset))
-                    (error "Inconsistent Git hunk"))
-                  (dotimes (i gap) (aset line-map (+ new-offset i) (+ old-offset i 1)))
-                  (cl-incf old-offset (+ gap old-count))
-                  (cl-incf new-offset (+ gap new-count)))))
-          (delete-directory temp-directory t))))
+      (pcase-dolist (`(,old-index ,old-count ,new-index ,new-count)
+                     (total-review--diff-hunks old-content new-content))
+        (let ((gap (- old-index old-offset)))
+          (unless (= gap (- new-index new-offset))
+            (error "Inconsistent Git hunk"))
+          (dotimes (i gap)
+            (aset line-map (+ new-offset i) (+ old-offset i 1)))
+          (cl-incf old-offset (+ gap old-count))
+          (cl-incf new-offset (+ gap new-count)))))
+    ;; Copy any unchanged lines remaining after the last hunk.
     (dotimes (i (- new-line-count new-offset))
       (aset line-map (+ new-offset i) (+ old-offset i 1)))
     line-map))

@@ -99,6 +99,49 @@
     (should-not (total-review--db-get root "b" "id"))
     (should-not (total-review--db-get "/elsewhere/" "a" "id"))))
 
+(ert-deftest total-review-test-line-count ()
+  "Count lines using POSIX/Git semantics, including unterminated last lines."
+  (should (= 0 (total-review--line-count "")))
+  (should (= 1 (total-review--line-count "a")))
+  (should (= 1 (total-review--line-count "a\n")))
+  (should (= 1 (total-review--line-count "\n")))
+  (should (= 2 (total-review--line-count "a\n\n")))
+  (should (= 2 (total-review--line-count "a\nb"))))
+
+(ert-deftest total-review-test-tree ()
+  "List regular files with optional sizes, skipping symlinks and preserving tricky names."
+  (total-review-test--project
+    (let* ((a-blob (total-review-test--commit "hello\n" "a"))
+           (sub-dir (expand-file-name "sub" root)))
+      (make-directory sub-dir)
+      (let ((sub-blob (total-review-test--commit "1234567890" "sub/two words\tname")))
+        (make-symbolic-link "a" (total-review--filename root "link"))
+        (total-review--git root "add" "--" "link")
+        (total-review--git root "-c" "user.name=Test" "-c" "user.email=t@example.org"
+                           "commit" "-qm" "add symlink")
+        (should (equal (total-review--tree root "HEAD")
+                       (list (list "a" a-blob nil)
+                             (list "sub/two words\tname" sub-blob nil))))
+        (should (equal (total-review--tree root "HEAD" nil t)
+                       (list (list "a" a-blob 6)
+                             (list "sub/two words\tname" sub-blob 10))))
+        (should (equal (total-review--tree root "HEAD" "sub/two words\tname" t)
+                       (list (list "sub/two words\tname" sub-blob 10))))
+        (should (equal (total-review--blob-id root "sub/two words\tname" "HEAD") sub-blob))
+        (should-not (total-review--blob-id root "sub" "HEAD"))
+        (should-not (total-review--blob-id root "link" "HEAD"))))))
+
+(ert-deftest total-review-test-diff-hunks ()
+  "Convert Git diff headers into zero-based (old-index old-count new-index new-count) hunks."
+  (should (equal (total-review--diff-hunks "" "a\n")
+                 '((0 0 0 1))))
+  (should (equal (total-review--diff-hunks "a\n" "")
+                 '((0 1 0 0))))
+  (should (equal (total-review--diff-hunks "a\nb\nc\n" "a\nB\nc\n")
+                 '((1 1 1 1))))
+  (should (equal (total-review--diff-hunks "a\nb\nc\n" "x\na\nb\nC\nD\n")
+                 '((0 0 0 1) (2 1 3 2)))))
+
 (ert-deftest total-review-test-hunks ()
   "Map unchanged lines across insertions, deletions, and edits."
   (pcase-dolist (`(,old-content ,new-content ,expected)
