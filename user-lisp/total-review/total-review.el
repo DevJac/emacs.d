@@ -349,7 +349,9 @@ otherwise SIZE is nil."
   (string-replace "\r\n" "\n" (total-review--git root "cat-file" "blob" blob-id)))
 
 (defun total-review--line-count (content)
-  "Count lines in CONTENT, including an unterminated last line."
+  "Count lines in CONTENT, including an unterminated last line.
+
+POSIX and Git consider \\n to be a line terminator that comes at the end of a line."
   (+ (cl-count ?\n content)
      (if (or (string-empty-p content) (string-suffix-p "\n" content)) 0 1)))
 
