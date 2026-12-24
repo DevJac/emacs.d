@@ -1,7 +1,7 @@
 ;;; total-review.el --- Total Reviews instead of total rewrites -*- lexical-binding: t; -*-
 
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 1.4.3
+;; Version: 1.4.4
 
 ;;; Commentary:
 
@@ -265,7 +265,7 @@ The line count tells us where to stop reading the last byte."
         (aset reviewed i (> (logand byte mask) 0))))
     reviewed))
 
-(defun total-review--put (root relative-path blob-id reviewed)
+(defun total-review--db-put (root relative-path blob-id reviewed)
   "Save and return REVIEWED for BLOB-ID at RELATIVE-PATH in ROOT."
   (sqlite-execute (total-review--db)
                   "INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,CAST(? AS BLOB))"
@@ -273,11 +273,11 @@ The line count tells us where to stop reading the last byte."
                         (total-review--pack-reviewed reviewed)))
   reviewed)
 
-(defun total-review--get (root relative-path blob-id &optional content)
+(defun total-review--db-get (root relative-path blob-id &optional expected-line-count)
   "Return the review for ROOT, RELATIVE-PATH and BLOB-ID, or nil if absent.
 
-The stored line count determines the expected byte count.  When
-CONTENT is available, check the line count against the text too."
+Several line counts can fit in the same number of bytes.  If you
+supply EXPECTED-LINE-COUNT, check that the stored count matches it."
   (when-let* ((row (car (sqlite-select
                          (total-review--db)
                          "SELECT line_count, reviewed FROM reviews
@@ -287,7 +287,7 @@ CONTENT is available, check the line count against the text too."
           (packed-reviewed (cadr row)))
       (unless (and (natnump line-count) (stringp packed-reviewed)
                    (= (length packed-reviewed) (ceiling line-count 8))
-                   (or (null content) (= line-count (total-review--line-count content))))
+                   (or (null expected-line-count) (= line-count expected-line-count)))
         (error "Inconsistent review data for %s at %s" relative-path blob-id))
       (total-review--unpack-reviewed packed-reviewed line-count))))
 
@@ -437,7 +437,7 @@ With PREVIEW, return the initial bits without saving them."
     (cl-loop for parent-commit-id in (cdr (split-string commit-ids-text))
              for parent-blob-id = (total-review--blob-id root relative-path parent-commit-id)
              for parent-reviewed =
-             (and parent-blob-id (total-review--get root relative-path parent-blob-id))
+             (and parent-blob-id (total-review--db-get root relative-path parent-blob-id))
              when parent-reviewed return
              (let ((old-content (total-review--content root parent-blob-id)))
                (unless (= (length parent-reviewed) (total-review--line-count old-content))
@@ -445,13 +445,14 @@ With PREVIEW, return the initial bits without saving them."
                (total-review--transfer parent-reviewed
                                        (total-review--line-map old-content content)
                                        reviewed)))
-    (if preview reviewed (total-review--put root relative-path blob-id reviewed))))
+    (if preview reviewed (total-review--db-put root relative-path blob-id reviewed))))
 
 (defun total-review--head-review (root relative-path blob-id &optional content)
   "Read or initialize BLOB-ID for tracked RELATIVE-PATH in ROOT.
 
 Callers that already read the HEAD blob can supply CONTENT."
-  (or (total-review--get root relative-path blob-id content)
+  (or (total-review--db-get root relative-path blob-id
+                            (and content (total-review--line-count content)))
       (total-review--transfer-or-create-new-head-review
        root relative-path blob-id (or content (total-review--content root blob-id)))))
 
@@ -493,7 +494,8 @@ percentage.  Historical reviews can restore manually cleared bits."
                            (total-review--blob-id root relative-path "HEAD"))
                       (user-error "No tracked HEAD file")))
          (content (total-review--content root blob-id))
-         (saved-reviewed (total-review--get root relative-path blob-id content))
+         (saved-reviewed (total-review--db-get root relative-path blob-id
+                                               (total-review--line-count content)))
          (reviewed (if saved-reviewed (copy-sequence saved-reviewed)
                      (total-review--transfer-or-create-new-head-review
                       root relative-path blob-id content t)))
@@ -504,9 +506,11 @@ percentage.  Historical reviews can restore manually cleared bits."
                                  WHERE root=? AND path=? AND blob_id<>?"
                                 (list root relative-path blob-id)))
       (when-let* ((old-content (ignore-errors (total-review--content root (car row)))))
-        (when (total-review--transfer (total-review--get root relative-path (car row) old-content)
-                                      (total-review--line-map old-content content)
-                                      reviewed threshold)
+        (when (total-review--transfer
+               (total-review--db-get root relative-path (car row)
+                                     (total-review--line-count old-content))
+               (total-review--line-map old-content content)
+               reviewed threshold)
           (cl-incf similar-count))))
     (let ((added-count (- (bool-vector-count-population reviewed) before-count)))
       (cond
@@ -515,9 +519,9 @@ percentage.  Historical reviews can restore manually cleared bits."
                           added-count similar-count relative-path))
         (unless (and (equal blob-id (total-review--blob-id root relative-path "HEAD"))
                      (total-review--tracked-p root relative-path)
-                     (equal saved-reviewed (total-review--get root relative-path blob-id)))
+                     (equal saved-reviewed (total-review--db-get root relative-path blob-id)))
           (user-error "Review changed during confirmation.  Please try again"))
-        (total-review--put root relative-path blob-id reviewed)
+        (total-review--db-put root relative-path blob-id reviewed)
         (total-review--sync root relative-path)
         (message "Restored %d reviewed lines" added-count))))))
 
@@ -613,7 +617,7 @@ to the preceding line when the region ends at a line beginning."
              below (min (length line-map) (line-number-at-pos end t))
              for line = (aref line-map i)
              when line do (aset reviewed (1- line) value))
-    (total-review--put root relative-path blob-id reviewed)
+    (total-review--db-put root relative-path blob-id reviewed)
     (deactivate-mark)
     (total-review--sync root relative-path view)
     (total-review-progress reviewed)))
@@ -830,7 +834,7 @@ adding any files."
         (with-sqlite-transaction (total-review--db)
           (pcase-dolist (`(,relative-path ,blob-id ,line-count) pending-files)
             (unless (total-review--tracked-p root relative-path)
-              (total-review--put root relative-path blob-id (make-bool-vector line-count nil)))))
+              (total-review--db-put root relative-path blob-id (make-bool-vector line-count nil)))))
         (total-review--sync root)
         (message "Added %d files, %d already tracked, %d skipped"
                  (length pending-files)
