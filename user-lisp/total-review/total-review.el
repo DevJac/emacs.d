@@ -317,27 +317,31 @@ matches it."
   ;; Emacs treats a leading tilde as part of the name.
   (expand-file-name (concat "./" relative-path) root))
 
-(defun total-review--tree (root revision &optional relative-path sizes)
-  "List regular files in ROOT at REVISION as (relative-path . blob-id) pairs.
+(defun total-review--tree (root revision &optional relative-path include-sizes)
+  "List regular files in ROOT at REVISION as (RELATIVE-PATH BLOB-ID SIZE) lists.
 
 When RELATIVE-PATH is non-nil, restrict the listing to that path.
-When SIZES is a hash table, record each path's byte count in it."
+When INCLUDE-SIZES is non-nil, populate SIZE with the byte count;
+otherwise SIZE is nil."
   ;; A path can contain spaces, tabs and even newlines.  Git's NUL
   ;; separator keeps the name intact.
-  (cl-loop for entry in (split-string
-                         (apply #'total-review--git root "ls-tree"
-                                (if sizes "-rzl" "-rz") revision "--"
-                                (and relative-path (list relative-path))) "\0" t)
-           when (string-match (rx bos "100" (+ digit) " blob " (group (+ xdigit))
-                                  (opt (+ " ") (group (+ digit))) "\t") entry)
-           collect (let ((entry-relative-path (substring entry (match-end 0))))
-                     (when sizes
-                       (puthash entry-relative-path (string-to-number (match-string 2 entry)) sizes))
-                     (cons entry-relative-path (match-string 1 entry)))))
+  (let* ((flags (if include-sizes "-rzl" "-rz"))
+         (path-args (when relative-path (list relative-path)))
+         (output (apply #'total-review--git root "ls-tree" flags revision "--" path-args))
+         result)
+    (dolist (entry (split-string output "\0" t) (nreverse result))
+      (when-let* ((tab (string-search "\t" entry)))
+        (cl-destructuring-bind (mode type blob-id &optional size)
+            (split-string (substring entry 0 tab))
+          (when (and (equal type "blob") (string-prefix-p "100" mode))
+            (push (list (substring entry (1+ tab))
+                        blob-id
+                        (and size (string-to-number size)))
+                  result)))))))
 
 (defun total-review--blob-id (root relative-path revision)
   "Return the blob ID for RELATIVE-PATH in ROOT at REVISION, if present."
-  (cdr (assoc relative-path (total-review--tree root revision relative-path))))
+  (cadr (assoc relative-path (total-review--tree root revision relative-path))))
 
 (defun total-review--content (root blob-id)
   "Read BLOB-ID in ROOT as text with LF line endings."
@@ -811,19 +815,17 @@ rejecting binary files."
 Without RELATIVE-PATHS, consider every regular file in HEAD.  EXPLICIT means
 the user picked one file.  PREVIEW runs the same checks without
 adding any files."
-  (let ((sizes (make-hash-table :test #'equal))
-        (existing-count 0) pending-files skipped)
+  (let ((existing-count 0) pending-files skipped)
     ;; Count first so the question describes exactly what will change.
     ;;
     ;; Each new file needs only a path, a blob ID and a line count.
     ;; Keep those three values until the user answers, then open the
     ;; write transaction.  No file needs a second inspection.
-    (pcase-dolist (`(,relative-path . ,blob-id) (total-review--tree root "HEAD" nil sizes))
+    (pcase-dolist (`(,relative-path ,blob-id ,size) (total-review--tree root "HEAD" nil t))
       (when (or (null relative-paths) (member relative-path relative-paths))
         (if (total-review--tracked-p root relative-path)
             (cl-incf existing-count)
-          (let ((result (total-review--inspect root relative-path blob-id
-                                               (gethash relative-path sizes) explicit)))
+          (let ((result (total-review--inspect root relative-path blob-id size explicit)))
             (cond ((numberp result) (push (list relative-path blob-id result) pending-files))
                   (explicit (user-error "%s: %s" relative-path result))
                   (t (push (cons relative-path result) skipped)))))))
@@ -1062,7 +1064,7 @@ from HEAD and ERRORS is a list of formatted error strings."
   ;; errors rather than aborting so one unreadable review does not hide
   ;; the rest of the project.
   (let ((tree (make-hash-table :test #'equal)) absent-relative-paths errors)
-    (pcase-dolist (`(,relative-path . ,blob-id) (total-review--tree root "HEAD"))
+    (pcase-dolist (`(,relative-path ,blob-id _) (total-review--tree root "HEAD"))
       (puthash relative-path blob-id tree))
     (with-sqlite-transaction (total-review--db)
       (dolist (relative-path (total-review--relative-paths root))

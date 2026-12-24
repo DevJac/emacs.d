@@ -326,7 +326,7 @@
             (dired-mark 1)
             (total-review-track-dired)
             (should (equal (total-review--relative-paths root) '("b file")))
-            (let ((blob-id (cdr (assoc "b file" (total-review--tree root "HEAD")))))
+            (let ((blob-id (cadr (assoc "b file" (total-review--tree root "HEAD")))))
               (total-review--db-put root "b file" blob-id (bool-vector t))
               (total-review-track-project)
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
