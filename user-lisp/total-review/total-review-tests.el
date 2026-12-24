@@ -61,7 +61,7 @@
                        "commit" "-qm" "test")
     (total-review--blob-id root relative-path "HEAD")))
 
-(ert-deftest total-review-filename ()
+(ert-deftest total-review-test-filename ()
   "Resolve Git names relative to the project, including a literal tilde."
   (let ((root "/some/project/"))
     (should (equal (total-review--filename root "src/player.gd")
@@ -69,7 +69,7 @@
     (should (equal (total-review--filename root "~/player.gd")
                    "/some/project/~/player.gd"))))
 
-(ert-deftest total-review-pack-reviewed ()
+(ert-deftest total-review-test-pack-reviewed ()
   "Check the stored bytes independently of the unpacker."
   (let ((packed-reviewed (total-review--pack-reviewed
                           (bool-vector t nil nil nil nil nil nil t t))))
@@ -77,13 +77,14 @@
     (should (equal packed-reviewed (unibyte-string #x81 #x80))))
   (should (equal (total-review--pack-reviewed (bool-vector)) "")))
 
-(ert-deftest total-review-unpack-reviewed ()
+(ert-deftest total-review-test-unpack-reviewed ()
   "Read only the requested lines, even when the padding bits are set."
   (should (equal (total-review--unpack-reviewed (unibyte-string #x41 #xff) 10)
                  (bool-vector nil t nil nil nil nil nil t t t)))
   (should (equal (total-review--unpack-reviewed "" 0) (bool-vector))))
 
-(ert-deftest total-review-packed-bits ()
+(ert-deftest total-review-test-packed-bits ()
+  "Round-trip packed review bits through SQLite across byte boundaries."
   (total-review-test--project
     (dolist (line-count '(0 1 4 7 8 9 16 19 256))
       (let ((reviewed (make-bool-vector line-count t)))
@@ -98,7 +99,8 @@
     (should-not (total-review--db-get root "b" "id"))
     (should-not (total-review--db-get "/elsewhere/" "a" "id"))))
 
-(ert-deftest total-review-hunks ()
+(ert-deftest total-review-test-hunks ()
+  "Map unchanged lines across insertions, deletions, and edits."
   (pcase-dolist (`(,old-content ,new-content ,expected)
                  '(("" "" []) ("" "a\n" [nil]) ("a\n" "" [])
                    ("a" "a\n" [nil]) ("a\n\n" "a\n\n" [1 2])
@@ -108,7 +110,8 @@
                    ("α\nb\nc\nd\ne" "α\nb \nd\ne" [1 nil 4 5])))
     (should (equal expected (total-review--line-map old-content new-content)))))
 
-(ert-deftest total-review-edits-and-overlay-lifetime ()
+(ert-deftest total-review-test-edits-and-overlay-lifetime ()
+  "Verify marking, narrowing, timers, and overlay cleanup."
   (total-review-test--project
     (let* ((blob-id (total-review-test--commit "a\n\nb\n"))
            (foreign (make-overlay 1 1)))
@@ -146,7 +149,8 @@
       (should-not (cl-some (lambda (o) (overlay-get o 'total-review))
                            (overlays-in 1 (point-max)))))))
 
-(ert-deftest total-review-first-parent-and-manual-recovery ()
+(ert-deftest total-review-test-first-parent-and-manual-recovery ()
+  "Carry reviews from parents, recover by similarity threshold, and reset history."
   (total-review-test--project
     (let* ((original-content "a\nb\nc\nd\ne\n")
            (first-blob-id (total-review-test--commit original-content)))
@@ -170,7 +174,8 @@
         (total-review-transfer-history 0)
         (should (equal (total-review--db-get root "a" third-blob-id) (make-bool-vector 5 nil)))))))
 
-(ert-deftest total-review-bulk-exclusions-and-explicit-selection ()
+(ert-deftest total-review-test-bulk-exclusions-and-explicit-selection ()
+  "Skip binary and excluded files in bulk tracking, while allowing explicit text files."
   (total-review-test--project
     (total-review-test--commit "ok\n" "a")
     (total-review-test--commit "data\0" "bytes")
@@ -186,7 +191,8 @@
       (total-review-track-file))
     (should (total-review--tracked-p root "x.min.js"))))
 
-(ert-deftest total-review-missing-paths ()
+(ert-deftest total-review-test-missing-paths ()
+  "Untrack files absent from the working tree only after confirmation."
   (total-review-test--project
     (total-review-test--commit "x")
     (total-review-test--commit "y" "b")
@@ -200,7 +206,8 @@
         (total-review-untrack-missing-files)))
     (should (equal (total-review--relative-paths root) '("b")))))
 
-(ert-deftest total-review-groups-and-report ()
+(ert-deftest total-review-test-groups-and-report ()
+  "Wrap between unreviewed groups and keep local edits out of report totals."
   (total-review-test--project
     (insert "a\nb\nc\n")
     (total-review-test--commit (buffer-string))
@@ -220,7 +227,8 @@
       (total-review--render-report)
       (should (search-forward "1 / 3 lines (33.33%)" nil t)))))
 
-(ert-deftest total-review-report-ui ()
+(ert-deftest total-review-test-report-ui ()
+  "Sort report columns and preserve sort order across `revert-buffer'."
   (total-review-test--project
     (let ((blob-id (total-review-test--commit "first\nsecond\n")))
       (total-review-test--commit "single\n" "b")
@@ -255,7 +263,8 @@
                 (should (equal (first-relative-path) "a")))
             (kill-buffer report)))))))
 
-(ert-deftest total-review-report-diagnostics ()
+(ert-deftest total-review-test-report-diagnostics ()
+  "Report absent files and corrupted rows without reading cached blobs."
   (total-review-test--project
     (total-review-test--commit "one\n")
     (total-review-test--commit "bad\n" "b")
@@ -277,7 +286,8 @@
       (should (search-forward "missing" nil t))
       (should (search-forward "b — Inconsistent review data" nil t)))))
 
-(ert-deftest total-review-random-weights-and-retries ()
+(ert-deftest total-review-test-random-weights-and-retries ()
+  "Weight random selection by pending lines and retry after vanishing slots."
   (total-review-test--project
     (total-review-test--commit "1\n2\n3\n")
     (total-review-test--commit "4\n" "b")
@@ -304,7 +314,8 @@
         (should (= 8 (cdr (total-review--random-target root))))
         (should (= calls 4))))))
 
-(ert-deftest total-review-dired-marks ()
+(ert-deftest total-review-test-dired-marks ()
+  "Track, reset, and untrack files marked in Dired."
   (total-review-test--project
     (total-review-test--commit "one")
     (total-review-test--commit "two" "b file")
@@ -325,7 +336,8 @@
                 (should (equal (total-review--relative-paths root) '("a"))))))
         (kill-buffer buffer)))))
 
-(ert-deftest total-review-branch-revisit ()
+(ert-deftest total-review-test-branch-revisit ()
+  "Keep per-blob reviews independent when switching between branches."
   (total-review-test--project
     (let ((blob-id (total-review-test--commit "first\nsecond\n")))
       (total-review-track-project)
@@ -340,7 +352,8 @@
       (should (equal blob-id (nth 2 (total-review--view))))
       (should (equal (nth 3 (total-review--view)) (bool-vector t nil))))))
 
-(ert-deftest total-review-complete-missing-path ()
+(ert-deftest total-review-test-complete-missing-path ()
+  "Allow resetting and untracking a tracked file deleted from disk."
   (total-review-test--project
     (let ((blob-id (total-review-test--commit "a")))
       (total-review--db-put root "a" blob-id (bool-vector t))
@@ -356,7 +369,8 @@
         (total-review-untrack-file)
         (should-not (total-review--relative-paths root))))))
 
-(ert-deftest total-review-size-before-content ()
+(ert-deftest total-review-test-size-before-content ()
+  "Reject oversized files before reading their blob contents."
   (total-review-test--project
     (total-review-test--commit "large\n")
     (let ((total-review-max-file-size 3))
@@ -369,7 +383,8 @@
       (total-review--track root (list "a") t)
       (should (total-review--tracked-p root "a")))))
 
-(ert-deftest total-review-detect-inconsistent-storage ()
+(ert-deftest total-review-test-detect-inconsistent-storage ()
+  "Signal an error when stored review length disagrees with the blob or byte size."
   (total-review-test--project
     (let ((blob-id (total-review-test--commit "first\nsecond\n")))
       (total-review--db-put root "a" blob-id (bool-vector nil))
@@ -377,7 +392,8 @@
       (sqlite-execute total-review--db "UPDATE reviews SET line_count=9")
       (should-error (total-review--db-get root "a" blob-id)))))
 
-(ert-deftest total-review-mark-compares-once ()
+(ert-deftest total-review-test-mark-compares-once ()
+  "Reuse the current view when marking so the buffer is diffed only once."
   (total-review-test--project
     (total-review-test--commit "first\nsecond\n")
     (insert "first\nlocal\n")
@@ -393,7 +409,8 @@
     (should (string-match-p "1/2 reviewed" (total-review-progress)))
     (should-not (get-char-property 1 'total-review))))
 
-(ert-deftest total-review-auto-refresh-failure ()
+(ert-deftest total-review-test-auto-refresh-failure ()
+  "Clear stale overlays on auto-refresh error while explicit refresh still signals."
   (total-review-test--project
     (total-review-test--commit "hello\n")
     (total-review-track-project)
@@ -410,7 +427,8 @@
       (should-not (get-char-property 1 'total-review))
       (should-error (total-review-refresh)))))
 
-(ert-deftest total-review-merge-parent-order ()
+(ert-deftest total-review-test-merge-parent-order ()
+  "Check merge parents in Git order and stop at the first stored review."
   (total-review-test--project
     (total-review-test--commit "base\n")
     (total-review--git root "checkout" "-qb" "other")
@@ -429,7 +447,8 @@
                           root "a" blob-id content)
                          (bool-vector nil nil nil))))))))
 
-(ert-deftest total-review-random-uses-live-text ()
+(ert-deftest total-review-test-random-uses-live-text ()
+  "Jump to the current buffer line position reflecting unsaved edits."
   (total-review-test--project
     (total-review-test--commit "first\nsecond\n")
     (total-review-test--commit "removed\n" "b")
@@ -446,7 +465,8 @@
         (total-review-mark-reviewed)
         (should-error (total-review-random-project) :type 'user-error)))))
 
-(ert-deftest total-review-bulk-confirmation ()
+(ert-deftest total-review-test-bulk-confirmation ()
+  "Confirm bulk tracking with accurate counts while skipping prompts for single files."
   (total-review-test--project
     (total-review-test--commit "one")
     (total-review-test--commit "two" "b")
@@ -470,7 +490,8 @@
         (total-review-track-project)
         (should (= 2 (length questions)))))))
 
-(ert-deftest total-review-confirm-before-erasing ()
+(ert-deftest total-review-test-confirm-before-erasing ()
+  "Prompt before resetting or untracking only when there is data to erase."
   (total-review-test--project
     (let ((blob-id (total-review-test--commit "one")) prompts)
       (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "a"))
@@ -489,7 +510,8 @@
         (should (= 4 (length prompts)))
         (should (equal (total-review--db-get root "a" blob-id) (bool-vector t)))))))
 
-(ert-deftest total-review-preview-without-writing ()
+(ert-deftest total-review-test-preview-without-writing ()
+  "Leave the database unchanged when declining a history transfer."
   (total-review-test--project
     (let ((old-blob-id (total-review-test--commit "a\nb\nc\nd\ne\n")) prompts)
       (total-review--db-put root "a" old-blob-id (bool-vector t nil nil nil nil))
@@ -505,7 +527,8 @@
         (total-review-transfer-history)
         (should (equal (total-review--db-get root "a" blob-id) (bool-vector t nil nil nil nil)))))))
 
-(ert-deftest total-review-custom-binary-extensions ()
+(ert-deftest total-review-test-custom-binary-extensions ()
+  "Respect customized binary extensions while still rejecting NUL bytes."
   (total-review-test--project
     (should (= 35 (length total-review-binary-extensions)))
     (total-review-test--commit "looks like text" "data.Custom")
@@ -517,7 +540,7 @@
       (should (total-review--tracked-p root "data.Custom"))
       (should-error (total-review--track root '("raw") t) :type 'user-error))))
 
-(ert-deftest total-review-prefix-selects-missing-files ()
+(ert-deftest total-review-test-prefix-selects-missing-files ()
   "Exercise both prefix commands with the actual CRM parser."
   (total-review-test--project
     (let ((current-prefix-arg '(4))
@@ -544,7 +567,7 @@
         (should (= 3 (length prompts)))
         (dolist (prompt prompts) (should (string-match-p "2 file" prompt)))))))
 
-(ert-deftest total-review-prefix-default-and-annotations ()
+(ert-deftest total-review-test-prefix-default-and-annotations ()
   "Keep the visited path as default and label missing candidates."
   (total-review-test--project
     (let ((current-prefix-arg '(4)))
