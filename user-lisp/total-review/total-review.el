@@ -396,11 +396,15 @@ POSIX and Git consider \\n to be a line terminator that comes at the end of a li
 (defun total-review--diff-hunks (old-content new-content)
   "Return changed spans between OLD-CONTENT and NEW-CONTENT as a list of hunks.
 
-To find which lines stayed unchanged between two versions of a file,
-run `git diff --no-index -U0' and parse only its `@@' hunk headers.
-Each returned hunk is (OLD-INDEX OLD-COUNT NEW-INDEX NEW-COUNT),
-where OLD-INDEX and NEW-INDEX are zero-based line offsets where the
-changed span begins."
+This function runs `git diff --no-index -U0' on OLD-CONTENT and
+NEW-CONTENT, parses its `@@' hunk headers, and converts the hunks
+into a list of (OLD-INDEX OLD-COUNT NEW-INDEX NEW-COUNT) entries.
+
+OLD-INDEX and NEW-INDEX are zero-based line offsets where each
+changed span begins, and OLD-COUNT and NEW-COUNT are the number of
+lines covered by that span on each side.  OLD-CONTENT and
+NEW-CONTENT must differ; signal an error if Git fails or finds no
+hunks."
   (let* ((coding-system-for-write 'utf-8-unix)
          (coding-system-for-read 'utf-8-unix)
          (temp-directory (make-temp-file "total-review-" t))
@@ -524,28 +528,48 @@ nil), even if no bits in REVIEWED are modified; otherwise return nil."
   "Initialize a new HEAD review for RELATIVE-PATH in ROOT from BLOB-ID and CONTENT.
 
 When a tracked file is edited and committed, its new blob has no
-stored review yet.  Build a fresh review by inheriting reviewed
-lines from the first parent commit that has a stored review, then
-save it to the database.  With PREVIEW non-nil, return the initial
-review without saving it."
-  ;; A merge commit can have several parents.  Check them in Git's
-  ;; parent order and stop at the first parent that has a stored review,
-  ;; even if all of its lines are unreviewed.  Continuing to later
-  ;; parents could resurrect marks the reviewer deliberately cleared.
-  (let ((reviewed (make-bool-vector (total-review--line-count content) nil))
-        (commit-ids-text (total-review--git root "rev-list" "--parents" "-1" "HEAD")))
-    (cl-loop for parent-commit-id in (cdr (split-string commit-ids-text))
-             for parent-blob-id = (total-review--blob-id root relative-path parent-commit-id)
-             for parent-reviewed =
-             (and parent-blob-id (total-review--db-get root relative-path parent-blob-id))
-             when parent-reviewed return
-             (let ((old-content (total-review--content root parent-blob-id)))
-               (unless (= (length parent-reviewed) (total-review--line-count old-content))
-                 (error "Review length disagrees with parent of %s" relative-path))
-               (total-review--transfer parent-reviewed
-                                       (total-review--line-map old-content content)
-                                       reviewed)))
-    (if preview reviewed (total-review--db-put root relative-path blob-id reviewed))))
+stored review yet.  Build a new review bool-vector by inheriting
+reviewed lines from the first parent commit that has a stored
+review, save it to the database, and return it.  With PREVIEW
+non-nil, return the bool-vector without saving it to the database."
+  ;; Review data only stores two states per line (reviewed or unreviewed),
+  ;; with no record of whether a line was never reviewed or was
+  ;; deliberately marked unreviewed.  Because `total-review--transfer' is
+  ;; additive (it only sets reviewed bits and never clears them) merging
+  ;; multiple versions has a reviewed-line bias: if a line is marked
+  ;; reviewed in any one version, that mark wins and overwrites an
+  ;; unreviewed state in the others.
+  ;;
+  ;; Walking further back through history or merging every parent of a
+  ;; merge commit would amplify that bias, letting older commits or
+  ;; other branches silently resurrect marks the reviewer deliberately
+  ;; cleared or reset. Instead, check only HEAD's direct parents in
+  ;; Git's parent order and stop at the first parent that has a stored
+  ;; review, even if every bit in that review is clear. (Recovering
+  ;; from arbitrary older versions is left to the explicit
+  ;; `total-review-transfer-history' command.)
+  (let* ((reviewed (make-bool-vector (total-review--line-count content) nil))
+         ;; `git rev-list --parents -1 HEAD' prints: HEAD PARENT1 PARENT2 ...
+         ;; Drop HEAD itself with `cdr' to get only the parent commit IDs.
+         (parent-commit-ids
+          (cdr (split-string (total-review--git root "rev-list" "--parents" "-1" "HEAD"))))
+         (parent-match
+          (cl-some (lambda (parent-commit-id)
+                     (when-let* ((parent-blob-id
+                                  (total-review--blob-id root relative-path parent-commit-id))
+                                 (parent-reviewed
+                                  (total-review--db-get root relative-path parent-blob-id)))
+                       (cons parent-blob-id parent-reviewed)))
+                   parent-commit-ids)))
+    (when parent-match
+      (pcase-let* ((`(,parent-blob-id . ,parent-reviewed) parent-match)
+                   (old-content (total-review--content root parent-blob-id)))
+        (unless (= (length parent-reviewed) (total-review--line-count old-content))
+          (error "Review length disagrees with parent of %s" relative-path))
+        (total-review--transfer parent-reviewed
+                                (total-review--line-map old-content content)
+                                reviewed)))
+    (if preview reviewed (total-review--db-put root relative-path blob-id reviewed)))
 
 (defun total-review--head-review (root relative-path blob-id &optional content)
   "Return the review bool-vector for BLOB-ID at RELATIVE-PATH in ROOT.
